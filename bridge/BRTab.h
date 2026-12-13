@@ -13,6 +13,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)tab:(BRTab *)tab didChangeURL:(NSURL *)url NS_SWIFT_NAME(tab(_:didChangeURL:));
 - (void)tab:(BRTab *)tab didChangeLoadProgress:(double)progress;   // 0.0 - 1.0
 - (void)tab:(BRTab *)tab didChangeLoadingState:(BOOL)isLoading;     // canGoBack/canGoForward updated too
+/// New page icon, or nil when the page has none (show a default icon).
+- (void)tab:(BRTab *)tab didChangeFavicon:(nullable NSImage *)favicon;
+/// A key-down is about to go to the page. Return YES if the app handled it (e.g. a reserved
+/// browser shortcut such as Cmd-T / Cmd-W / Ctrl-Tab); the page then never sees it.
+/// Return NO (or don't implement) to let the page have it first.
+- (BOOL)tab:(BRTab *)tab shouldHandleKeyEquivalent:(NSEvent *)event;
+/// A close was cancelled by the page's beforeunload prompt ("Stay"). The tab is open and usable.
+- (void)tabDidCancelClose:(BRTab *)tab;
 /// The browser is fully destroyed. Swift may release the tab now.
 - (void)tabDidClose:(BRTab *)tab;
 @end
@@ -35,6 +43,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL isLoading;
 @property (nonatomic, readonly) BOOL canGoBack;
 @property (nonatomic, readonly) BOOL canGoForward;
+/// Current page icon (nil until one is loaded, and reset to nil on each new page).
+@property (nonatomic, readonly, nullable) NSImage *favicon;
 
 - (void)navigateTo:(NSURL *)url;
 - (void)goBack;

@@ -111,7 +111,15 @@ final class AddressField: NSTextField {
 
     func setCurrent(_ text: String) {
         currentText = text
-        if !isEditing { stringValue = text }
+        // Focused (field editor present) counts as editing, even before the first keystroke.
+        if !isEditing && currentEditor() == nil { stringValue = text }
+    }
+
+    /// Replace the displayed text unconditionally (tab switch).
+    func forceText(_ text: String) {
+        currentText = text
+        stringValue = text
+        if let editor = currentEditor() { editor.string = text }
     }
 
     func revert() {

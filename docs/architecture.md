@@ -91,10 +91,24 @@ hopping from CEF threads to the main thread.
 | `tab:didChangeTitle:` (`onTitleChanged`) | Page title changed. |
 | `tab:didChangeURL:` (`onURLChanged`) | Committed URL changed (navigation, history, redirects). |
 | `tab:didChangeLoadProgress:` (`onLoadProgress`) | `double` 0.0–1.0. |
+| `tab:didChangeFavicon:` | Page icon loaded (`NSImage`, up to 32pt, @2x when available) or `nil` when a new page has none. From `OnFaviconURLChange` → `CefBrowserHost::DownloadImage(is_favicon=true)`; a result arriving for an outdated page is dropped. |
+| `tab:shouldHandleKeyEquivalent:` | Before a key-down reaches the page (`CefKeyboardHandler::OnPreKeyEvent`, `os_event` → `NSEvent`). Swift returns YES for reserved browser shortcuts it handled; the page never sees them. Other keys go to the page; unhandled ones still reach the main menu as before. |
 | `tab:didChangeLoadingState:` | After `isLoading` / `canGoBack` / `canGoForward` change (`OnLoadingStateChange`). Read the properties. |
+| `tabDidCancelClose:` | A close (tab close or quit) was cancelled by the user choosing "Stay" in the beforeunload prompt. The tab stays open; Swift must treat it as not closing again. |
 | `tabDidClose:` | The underlying browser is fully destroyed; Swift may release the tab. |
 
 Swift name of the URL callback: `tab(_:didChangeURL:)`.
+
+### Multiple tabs (Phase 3)
+
+- A window holds any number of `BRTab`s. Swift owns the tab list, order and which tab is active.
+- **Switching tabs:** every tab's `view` stays in the window's view hierarchy (so its browser is
+  created and keeps running); background tabs are hidden with `view.isHidden = true` and the
+  active one shown and given `focus`. `CefBrowserHost::WasHidden` is not used: it is for
+  windowless rendering only. Chromium sees hidden NSViews as occluded.
+- **Closing a tab:** Swift calls `close`, keeps the tab until `tabDidClose:`, then removes its
+  view. A beforeunload "Stay" leaves the tab open. Closing the last tab closes the window.
+- **Quit / window close button:** unchanged; `NSApp.terminate` → `requestQuit` closes every tab.
 
 ## Rules for implementers
 

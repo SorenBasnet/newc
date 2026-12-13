@@ -3,6 +3,8 @@
 
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
+#include "include/cef_image.h"
+#include "include/cef_keyboard_handler.h"
 #include "include/cef_jsdialog_handler.h"
 #include "include/wrapper/cef_helpers.h"
 
@@ -28,16 +30,20 @@ typedef NS_ENUM(NSInteger, BRTabState) {
 @property (nonatomic, readwrite) BOOL isLoading;
 @property (nonatomic, readwrite) BOOL canGoBack;
 @property (nonatomic, readwrite) BOOL canGoForward;
+@property (nonatomic, readwrite, nullable) NSImage *favicon;
 - (void)br_hostViewDidMoveToWindow;
 - (void)br_afterCreated:(CefRefPtr<CefBrowser>)browser;
 - (void)br_beforeClose;
 - (void)br_titleChanged:(NSString *)title;
 - (void)br_addressChanged:(NSString *)url;
+- (void)br_mainFrameLoadStarted:(NSString *)url;
+- (void)br_faviconURLs:(const std::vector<CefString> &)urls browser:(CefRefPtr<CefBrowser>)browser;
+- (void)br_faviconDownloaded:(CefRefPtr<CefImage>)image generation:(NSUInteger)generation;
 - (void)br_progressChanged:(double)progress;
 - (void)br_loadingState:(BOOL)loading back:(BOOL)back forward:(BOOL)forward;
 - (void)br_popupToURL:(NSString *)url;
 - (void)br_unloadDialogWithCallback:(CefRefPtr<CefJSDialogCallback>)callback;
-- (void)br_closeCancelled;
+- (void)br_closeCancelled:(BOOL)wasClosing;
 @end
 
 @interface BRTab (Focus)
@@ -61,12 +67,30 @@ typedef NS_ENUM(NSInteger, BRTabState) {
 
 namespace {
 
+// Delivers a favicon download result back to the tab. Holds the tab weakly; the generation
+// captured at request time lets the tab drop results for an outdated page.
+class BRFaviconCallback : public CefDownloadImageCallback {
+ public:
+  BRFaviconCallback(BRTab* tab, NSUInteger generation) : tab_(tab), generation_(generation) {}
+  void OnDownloadImageFinished(const CefString&, int, CefRefPtr<CefImage> image) override {
+    CEF_REQUIRE_UI_THREAD();
+    [tab_ br_faviconDownloaded:image generation:generation_];
+  }
+
+ private:
+  __weak BRTab* tab_;
+  NSUInteger generation_;
+  IMPLEMENT_REFCOUNTING(BRFaviconCallback);
+  DISALLOW_COPY_AND_ASSIGN(BRFaviconCallback);
+};
+
 // Client holds the tab weakly. The engine registry keeps the tab alive until OnBeforeClose.
 class BRClient : public CefClient,
                  public CefLifeSpanHandler,
                  public CefDisplayHandler,
                  public CefLoadHandler,
-                 public CefJSDialogHandler {
+                 public CefJSDialogHandler,
+                 public CefKeyboardHandler {
  public:
   explicit BRClient(BRTab* tab) : tab_(tab) {}
 
@@ -74,6 +98,29 @@ class BRClient : public CefClient,
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
+  CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
+
+  // Lets the UI claim key equivalents (Cmd-T, Cmd-W, ...) before the page sees them. Only
+  // command/control chords are offered. When the delegate claims one we return true: CEF then
+  // neither delivers it to the page nor re-dispatches it to the menu, so it runs exactly once.
+  // |is_keyboard_shortcut| is deliberately left false: it would make CEF re-dispatch unclaimed
+  // events to the menu after the page ignores them, which would double-fire shortcuts the
+  // delegate already handled itself.
+  bool OnPreKeyEvent(CefRefPtr<CefBrowser>, const CefKeyEvent& event, CefEventHandle os_event,
+                     bool*) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (event.type != KEYEVENT_RAWKEYDOWN && event.type != KEYEVENT_KEYDOWN) return false;
+    if (!(event.modifiers & (EVENTFLAG_COMMAND_DOWN | EVENTFLAG_CONTROL_DOWN))) return false;
+    NSEvent* nsEvent = (__bridge NSEvent*)os_event;
+    // Modifier-only presses arrive as NSEventTypeFlagsChanged; only real key-downs are shortcuts
+    // (calling -characters on a non-key event raises an exception).
+    if (nsEvent.type != NSEventTypeKeyDown) return false;
+    BRTab* tab = tab_;
+    if (!nsEvent || !tab) return false;
+    id<BRTabDelegate> d = tab.delegate;
+    if (![d respondsToSelector:@selector(tab:shouldHandleKeyEquivalent:)]) return false;
+    return [d tab:tab shouldHandleKeyEquivalent:nsEvent];
+  }
 
   // CefJSDialogHandler: show our own "leave page?" prompt so we learn whether the user cancelled
   // the close (Stay). Other dialogs use CEF defaults.
@@ -135,11 +182,21 @@ class BRClient : public CefClient,
     if (frame->IsMain()) [tab_ br_addressChanged:Str(url)];
   }
 
+  void OnFaviconURLChange(CefRefPtr<CefBrowser> browser,
+                          const std::vector<CefString>& icon_urls) override {
+    CEF_REQUIRE_UI_THREAD();
+    [tab_ br_faviconURLs:icon_urls browser:browser];
+  }
+
   void OnLoadingProgressChange(CefRefPtr<CefBrowser>, double progress) override {
     [tab_ br_progressChanged:progress];
   }
 
   // CefLoadHandler
+  void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
+    if (frame->IsMain()) [tab_ br_mainFrameLoadStarted:Str(frame->GetURL())];
+  }
+
   void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool isLoading, bool canGoBack,
                             bool canGoForward) override {
     [tab_ br_loadingState:isLoading back:canGoBack forward:canGoForward];
@@ -163,6 +220,8 @@ class BRClient : public CefClient,
   BRTabState _state;
   BOOL _closeRequested;
   BOOL _unloadDialogPending;
+  NSUInteger _faviconGeneration;
+  NSMutableDictionary<NSString *, NSImage *> *_faviconCache;  // page URL (no fragment) -> icon
   BOOL _closeAfterDialog;  // close requested while a (navigation) beforeunload dialog was up
   NSURL *_initialURL;
   NSMutableArray<void (^)(void)> *_queued;
@@ -336,7 +395,8 @@ class BRClient : public CefClient,
     BOOL closeAfter = s->_closeAfterDialog;
     s->_closeAfterDialog = NO;
     if (!leave) {
-      [s br_closeCancelled];
+      // A close was pending if close was requested, state is Closing, or it was deferred.
+      [s br_closeCancelled:(closeAfter || s->_closeRequested || s->_state == BRTabStateClosing)];
     } else if (closeAfter && s->_state == BRTabStateClosing && s->_browser) {
       // Cmd-Q arrived while a navigation's dialog was up: carry out that close now.
       s->_browser->GetHost()->CloseBrowser(false);
@@ -353,10 +413,14 @@ class BRClient : public CefClient,
 }
 
 // The user chose "Stay": the tab (and the app, if quitting) carries on.
-- (void)br_closeCancelled {
+- (void)br_closeCancelled:(BOOL)wasClosing {
   if (_state == BRTabStateClosing) _state = BRTabStateCreated;
   _closeRequested = NO;
   [BREngine quitCancelled];
+  if (!wasClosing) return;  // plain navigation beforeunload "Stay": nothing was closing
+  // After the reset above, so the delegate sees a usable tab.
+  id<BRTabDelegate> d = _delegate;
+  if ([d respondsToSelector:@selector(tabDidCancelClose:)]) [d tabDidCancelClose:self];
 }
 
 - (void)br_closeForQuit {
@@ -376,10 +440,89 @@ class BRClient : public CefClient,
   if ([d respondsToSelector:@selector(tab:didChangeTitle:)]) [d tab:self didChangeTitle:title];
 }
 
+// Cache key: page URL without fragment.
+static NSString *FaviconKey(NSString *url) {
+  NSRange r = [url rangeOfString:@"#"];
+  return r.location == NSNotFound ? url : [url substringToIndex:r.location];
+}
+
+- (void)setFaviconAndNotify:(nullable NSImage *)image {
+  if (self.favicon == image) return;
+  self.favicon = image;
+  id<BRTabDelegate> d = _delegate;
+  if ([d respondsToSelector:@selector(tab:didChangeFavicon:)]) [d tab:self didChangeFavicon:image];
+}
+
+// A new main-frame document started loading: any in-flight download is stale. Chromium does NOT
+// re-fire OnFaviconURLChange when going back/forward to a previously visited page (verified), so
+// the bridge keeps a small per-tab cache page URL -> icon. If the new URL is cached, switch to
+// that icon straight away (no flicker); otherwise clear it. A fresh OnFaviconURLChange (new
+// pages, or pages that changed their icon) still downloads and overrides the cached one.
+- (void)br_mainFrameLoadStarted:(NSString *)url {
+  _faviconGeneration++;
+  [self setFaviconAndNotify:_faviconCache[FaviconKey(url)]];
+}
+
+- (void)br_faviconURLs:(const std::vector<CefString> &)urls browser:(CefRefPtr<CefBrowser>)browser {
+  if (urls.empty()) {
+    _faviconGeneration++;
+    [self setFaviconAndNotify:nil];
+    return;
+  }
+  // max_image_size is in DIPs: 32 gives crisp 16pt at 2x (and a 1x rep up to 32px).
+  // New request supersedes any in-flight one: the newest OnFaviconURLChange wins.
+  _faviconGeneration++;
+  browser->GetHost()->DownloadImage(urls.front(), true, 32, false,
+                                    new BRFaviconCallback(self, _faviconGeneration));
+}
+
+- (void)br_faviconDownloaded:(CefRefPtr<CefImage>)image generation:(NSUInteger)generation {
+  if (generation != _faviconGeneration || _state == BRTabStateClosed) return;
+  if (!image || image->IsEmpty()) return;  // keep whatever we have
+  NSImage *result = [[NSImage alloc] init];
+  for (float scale : {1.0f, 2.0f}) {
+    float actual = 0;
+    int w = 0, h = 0;
+    if (!image->GetRepresentationInfo(scale, actual, w, h) || actual != scale) continue;
+    int pw = 0, ph = 0;
+    CefRefPtr<CefBinaryValue> png = image->GetAsPNG(scale, true, pw, ph);
+    if (!png || png->GetSize() == 0) continue;
+    NSMutableData *data = [NSMutableData dataWithLength:png->GetSize()];
+    png->GetData(data.mutableBytes, data.length, 0);
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithData:data];
+    if (!rep) continue;
+    rep.size = NSMakeSize(pw / scale, ph / scale);  // points
+    [result addRepresentation:rep];
+  }
+  if (result.representations.count == 0) {
+    // No exact 1x/2x representation: fall back to whatever CEF has at 1x.
+    int pw = 0, ph = 0;
+    CefRefPtr<CefBinaryValue> png = image->GetAsPNG(1.0f, true, pw, ph);
+    if (!png || png->GetSize() == 0) return;
+    NSMutableData *data = [NSMutableData dataWithLength:png->GetSize()];
+    png->GetData(data.mutableBytes, data.length, 0);
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithData:data];
+    if (!rep) return;
+    rep.size = NSMakeSize(pw, ph);
+    [result addRepresentation:rep];
+  }
+  result.size = result.representations.firstObject.size;
+  if (self.url) {
+    if (!_faviconCache) _faviconCache = [NSMutableDictionary dictionary];
+    if (_faviconCache.count >= 64) [_faviconCache removeAllObjects];  // crude bound
+    _faviconCache[FaviconKey(self.url.absoluteString)] = result;
+  }
+  [self setFaviconAndNotify:result];
+}
+
 - (void)br_addressChanged:(NSString *)urlString {
   NSURL *u = [NSURL URLWithString:urlString];
   if (!u) return;
   self.url = u;
+  if (!self.favicon) {
+    NSImage *cached = _faviconCache[FaviconKey(urlString)];
+    if (cached) [self setFaviconAndNotify:cached];
+  }
   id<BRTabDelegate> d = _delegate;
   if ([d respondsToSelector:@selector(tab:didChangeURL:)]) [d tab:self didChangeURL:u];
 }

@@ -33,7 +33,7 @@ set(HELPER_SRCS helper/process_helper_mac.cc)
 # --- Main app (Swift) ----------------------------------------------------
 set(EXECUTABLE_NAME "${NEWC_TARGET}")
 set(PRODUCT_NAME "${NEWC_TARGET}")
-add_executable(${NEWC_TARGET} MACOSX_BUNDLE app/main.swift app/AppDelegate.swift app/BrowserWindowController.swift app/AddressBar.swift app/MainMenu.swift)
+add_executable(${NEWC_TARGET} MACOSX_BUNDLE app/main.swift app/AppDelegate.swift app/BrowserWindowController.swift app/AddressBar.swift app/MainMenu.swift app/TabItem.swift app/TabStripView.swift)
 # Not SET_EXECUTABLE_TARGET_PROPERTIES: CEF's C++ compiler flags are not valid for swiftc.
 target_compile_options(${NEWC_TARGET} PRIVATE
   "SHELL:-import-objc-header ${CMAKE_CURRENT_SOURCE_DIR}/bridge/newc-Bridging-Header.h")

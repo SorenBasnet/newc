@@ -9,6 +9,7 @@ enum MainMenu {
         main.addItem(submenuItem(editMenu()))
         main.addItem(submenuItem(viewMenu(target)))
         main.addItem(submenuItem(historyMenu(target)))
+        main.addItem(submenuItem(tabMenu(target)))
         return main
     }
 
@@ -38,9 +39,10 @@ enum MainMenu {
 
     private static func fileMenu(_ t: AnyObject) -> NSMenu {
         let m = NSMenu(title: "File")
+        add(m, "New Tab", #selector(AppDelegate.newTab(_:)), "t", target: t)
         add(m, "Open Location…", #selector(AppDelegate.openLocation(_:)), "l", target: t)
         m.addItem(.separator())
-        add(m, "Close Window", #selector(NSWindow.performClose(_:)), "w")
+        add(m, "Close Tab", #selector(AppDelegate.closeTab(_:)), "w", target: t)
         return m
     }
 
@@ -67,6 +69,20 @@ enum MainMenu {
         let m = NSMenu(title: "History")
         add(m, "Back", #selector(AppDelegate.goBack(_:)), "[", target: t)
         add(m, "Forward", #selector(AppDelegate.goForward(_:)), "]", target: t)
+        return m
+    }
+
+    private static func tabMenu(_ t: AnyObject) -> NSMenu {
+        let m = NSMenu(title: "Tab")
+        add(m, "Show Next Tab", #selector(AppDelegate.nextTab(_:)), "\t", mods: .control, target: t)
+        add(m, "Select Next Tab", #selector(AppDelegate.nextTab(_:)), "}", mods: .command, target: t)
+        add(m, "Show Previous Tab", #selector(AppDelegate.previousTab(_:)), "\t", mods: [.control, .shift], target: t)
+        add(m, "Select Previous Tab", #selector(AppDelegate.previousTab(_:)), "{", mods: .command, target: t)
+        m.addItem(.separator())
+        for n in 1...8 {
+            add(m, "Select Tab \(n)", #selector(AppDelegate.selectTabByNumber(_:)), "\(n)", target: t).tag = n
+        }
+        add(m, "Select Last Tab", #selector(AppDelegate.selectTabByNumber(_:)), "9", target: t).tag = 9
         return m
     }
 }
