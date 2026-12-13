@@ -17,7 +17,7 @@ CLAUDE.md               this file
 .claude/settings.json   allowed commands
 docs/architecture.md    the bridge interface: the contract all code follows
 docs/research.md        background research (embed vs fork, rendering hooks)
-scripts/fetch_cef.sh    downloads CEF into third_party/cef (Phase 1, not written yet)
+scripts/fetch_cef.sh    downloads CEF into third_party/cef (Phase 1)
 third_party/cef/        CEF binary distribution (git-ignored)
 bridge/                 Objective-C++ wrapper around CEF (only place CEF headers are used)
 app/                    Swift/AppKit UI
@@ -33,9 +33,12 @@ tests/
 - Agents do not commit; the main session commits after review.
 
 ## Commands
-Not established yet. Phase 1 fills these in with exact, copy-pasteable commands.
-- Fetch CEF: `scripts/fetch_cef.sh` (TODO)
-- Build cefsimple: TODO
+Pinned CEF: **150.0.21+ga61e9a5+chromium-150.0.7871.255** (macosarm64, standard). `scripts/fetch_cef.sh`
+resolves the newest stable 7871 build from the official index; override with `CEF_VERSION=<full cef_version>`.
+- Fetch CEF (idempotent, sha1-verified, tarball deleted after extract; `third_party/cef/current` symlink): `scripts/fetch_cef.sh`
+- Build cefsimple (configure + ninja into `build/cef`; passes `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` for cmake 4.x): `scripts/build_cefsimple.sh`
+  - equivalent: `cmake -G Ninja -DPROJECT_ARCH=arm64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -S third_party/cef/current -B build/cef && ninja -C build/cef cefsimple`
+- Run cefsimple: `open build/cef/tests/cefsimple/Release/cefsimple.app`
 - Build app: TODO
 - Run app: TODO
 - Clean: `rm -rf build/`
