@@ -1,0 +1,16 @@
+# CEF binary distribution (hundreds of MB, fetched by scripts/fetch_cef.sh)
+third_party/cef/
+third_party/*.tar.bz2
+
+# Build output
+build/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Local tooling
+.venv/
+.claude/settings.local.json
+
+# macOS
+.DS_Store
