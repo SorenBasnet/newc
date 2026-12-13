@@ -77,6 +77,8 @@ A tab is a `BRTab` object owned by Swift. It owns one CEF browser internally.
 | `-navigateTo:` (`navigate`) | Load a URL (`NSURL`). |
 | `-goBack` / `-goForward` | History navigation. No-op if not possible. |
 | `-reload` / `-stopLoading` | Reload or stop the current page. |
+| `-findText:forward:matchCase:findNext:` / `-stopFinding:` | Find in page (`CefBrowserHost::Find` / `StopFinding`). |
+| `-zoomIn` / `-zoomOut` / `-resetZoom`, `zoomPercent` | `CefBrowserHost::Zoom(CEF_ZOOM_COMMAND_*)`; `zoomPercent` derived from `GetZoomLevel()` (percent = 100 × 1.2^level), refreshed after zoom calls and page loads. |
 | `-focus` | Give keyboard focus to the page (`CefBrowserHost::SetFocus`). |
 | `-close` | Mandatory before release; begin closing. The tab is gone once the delegate gets `tabDidClose:`. |
 | `canGoBack`, `canGoForward`, `isLoading` | Read-only state, KVO-compliant. |
@@ -94,10 +96,18 @@ hopping from CEF threads to the main thread.
 | `tab:didChangeFavicon:` | Page icon loaded (`NSImage`, up to 32pt, @2x when available) or `nil` when a new page has none. From `OnFaviconURLChange` → `CefBrowserHost::DownloadImage(is_favicon=true)`; a result arriving for an outdated page is dropped. |
 | `tab:shouldHandleKeyEquivalent:` | Before a key-down reaches the page (`CefKeyboardHandler::OnPreKeyEvent`, `os_event` → `NSEvent`). Swift returns YES for reserved browser shortcuts it handled; the page never sees them. Other keys go to the page; unhandled ones still reach the main menu as before. |
 | `tab:didChangeLoadingState:` | After `isLoading` / `canGoBack` / `canGoForward` change (`OnLoadingStateChange`). Read the properties. |
+| `tab:requestsNewTabWithURL:inBackground:` | `OnBeforePopup` with a user gesture and a real URL: the CEF popup is cancelled and Swift opens a new tab (background for `CEF_WOD_NEW_BACKGROUND_TAB`, e.g. Cmd-click). The new tab has no `window.opener` link to the page (known limitation; some sign-in popups that message their opener won't work). Popups without a user gesture or to `about:blank` stay blocked. |
+| `tab:didUpdateFindResults:activeMatch:finalUpdate:` | Find-in-page results (`CefFindHandler::OnFindResult`), main thread. |
 | `tabDidCancelClose:` | A close (tab close or quit) was cancelled by the user choosing "Stay" in the beforeunload prompt. The tab stays open; Swift must treat it as not closing again. |
 | `tabDidClose:` | The underlying browser is fully destroyed; Swift may release the tab. |
 
 Swift name of the URL callback: `tab(_:didChangeURL:)`.
+
+### History (Phase 3)
+
+History is app data, not engine state: Swift records visits from `tab:didChangeURL:` +
+`tab:didChangeTitle:` and stores them itself (`~/Library/Application Support/newc/history.json`).
+No bridge API is needed. Recently closed tabs (Cmd-Shift-T) are also Swift-only.
 
 ### Multiple tabs (Phase 3)
 

@@ -12,6 +12,13 @@ final class TabItem {
     /// close() was requested and tabDidClose has not arrived (a beforeunload "Stay" can leave it set;
     /// selecting the tab again clears it).
     var isClosing = false
+    /// The user (not quit teardown) asked to close it: eligible for Reopen Closed Tab.
+    var userClosed = false
+    /// Last URL recorded in history for this tab (skips consecutive duplicates).
+    var lastHistoryURL: URL?
+    /// Last tab this one opened as a popup (for click-order insertion).
+    weak var lastPopupChild: TabItem?
+    var zoomObservation: NSKeyValueObservation?
 
     init(tab: BRTab) { self.tab = tab }
 

@@ -6,7 +6,7 @@ enum MainMenu {
         let main = NSMenu()
         main.addItem(submenuItem(appMenu()))
         main.addItem(submenuItem(fileMenu(target)))
-        main.addItem(submenuItem(editMenu()))
+        main.addItem(submenuItem(editMenu(target)))
         main.addItem(submenuItem(viewMenu(target)))
         main.addItem(submenuItem(historyMenu(target)))
         main.addItem(submenuItem(tabMenu(target)))
@@ -46,7 +46,7 @@ enum MainMenu {
         return m
     }
 
-    private static func editMenu() -> NSMenu {
+    private static func editMenu(_ target: AnyObject) -> NSMenu {
         let m = NSMenu(title: "Edit")
         add(m, "Undo", Selector(("undo:")), "z")
         add(m, "Redo", Selector(("redo:")), "z", mods: [.command, .shift])
@@ -55,6 +55,14 @@ enum MainMenu {
         add(m, "Copy", #selector(NSText.copy(_:)), "c")
         add(m, "Paste", #selector(NSText.paste(_:)), "v")
         add(m, "Select All", #selector(NSText.selectAll(_:)), "a")
+        m.addItem(.separator())
+        let find = NSMenu(title: "Find")
+        add(find, "Find…", #selector(AppDelegate.showFind(_:)), "f", target: target)
+        add(find, "Find Next", #selector(AppDelegate.findNextMatch(_:)), "g", target: target)
+        add(find, "Find Previous", #selector(AppDelegate.findPreviousMatch(_:)), "g", mods: [.command, .shift], target: target)
+        let findItem = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
+        findItem.submenu = find
+        m.addItem(findItem)
         return m
     }
 
@@ -62,6 +70,10 @@ enum MainMenu {
         let m = NSMenu(title: "View")
         add(m, "Reload", #selector(AppDelegate.reloadPage(_:)), "r", target: t)
         add(m, "Stop", #selector(AppDelegate.stopPage(_:)), ".", target: t)
+        m.addItem(.separator())
+        add(m, "Zoom In", #selector(AppDelegate.zoomIn(_:)), "=", target: t)
+        add(m, "Zoom Out", #selector(AppDelegate.zoomOut(_:)), "-", target: t)
+        add(m, "Actual Size", #selector(AppDelegate.zoomReset(_:)), "0", target: t)
         return m
     }
 
@@ -69,6 +81,11 @@ enum MainMenu {
         let m = NSMenu(title: "History")
         add(m, "Back", #selector(AppDelegate.goBack(_:)), "[", target: t)
         add(m, "Forward", #selector(AppDelegate.goForward(_:)), "]", target: t)
+        m.addItem(.separator())
+        add(m, "Show All History", #selector(AppDelegate.showHistory(_:)), "y", target: t)
+        add(m, "Reopen Closed Tab", #selector(AppDelegate.reopenClosedTab(_:)), "t", mods: [.command, .shift], target: t)
+        add(m, "Clear History…", #selector(AppDelegate.clearHistory(_:)), "", target: t)
+        m.delegate = t as? NSMenuDelegate
         return m
     }
 

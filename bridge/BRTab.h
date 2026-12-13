@@ -19,6 +19,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// browser shortcut such as Cmd-T / Cmd-W / Ctrl-Tab); the page then never sees it.
 /// Return NO (or don't implement) to let the page have it first.
 - (BOOL)tab:(BRTab *)tab shouldHandleKeyEquivalent:(NSEvent *)event;
+/// The page asked for a new tab (link with target=_blank, Cmd-click, or window.open after a
+/// user click). The bridge has cancelled CEF's own popup; Swift should open `url` in a new tab,
+/// selected unless `background` is YES. Never called without a user gesture.
+- (void)tab:(BRTab *)tab requestsNewTabWithURL:(NSURL *)url inBackground:(BOOL)background;
+/// Find-in-page results for the current search (CefFindHandler::OnFindResult).
+/// `activeMatch` is 1-based (0 = none). `finalUpdate` is YES when counting is complete.
+- (void)tab:(BRTab *)tab didUpdateFindResults:(NSInteger)matchCount activeMatch:(NSInteger)activeMatch finalUpdate:(BOOL)finalUpdate;
 /// A close was cancelled by the page's beforeunload prompt ("Stay"). The tab is open and usable.
 - (void)tabDidCancelClose:(BRTab *)tab;
 /// The browser is fully destroyed. Swift may release the tab now.
@@ -45,6 +52,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL canGoForward;
 /// Current page icon (nil until one is loaded, and reset to nil on each new page).
 @property (nonatomic, readonly, nullable) NSImage *favicon;
+/// Zoom as a percentage (100 = default). KVO-compliant; updated after zoom calls.
+@property (nonatomic, readonly) double zoomPercent;
 
 - (void)navigateTo:(NSURL *)url;
 - (void)goBack;
@@ -54,6 +63,16 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Give keyboard focus to the page (e.g. after Enter in the address bar).
 - (void)focus;
+
+/// Find in page. Call again with the same text and findNext:YES for the next/previous match.
+- (void)findText:(NSString *)text forward:(BOOL)forward matchCase:(BOOL)matchCase findNext:(BOOL)findNext;
+/// End the find session; clears highlights. `clearSelection` also deselects the active match.
+- (void)stopFinding:(BOOL)clearSelection;
+
+/// Zoom (CefBrowserHost::Zoom; per-site zoom is Chromium's default behaviour).
+- (void)zoomIn;
+- (void)zoomOut;
+- (void)resetZoom;
 
 /// Begin closing. The tab is gone once the delegate receives tabDidClose:.
 /// Mandatory: the bridge keeps every tab alive until it is closed (quit waits for all tabs).

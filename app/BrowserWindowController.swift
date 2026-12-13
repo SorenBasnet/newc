@@ -17,7 +17,15 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     /// Tab that was active before a background tab was selected just to close it; restored after.
     private var restoreItem: TabItem?
     private let homeURL = URL(string: "https://www.google.com")!
-    private var pageTop: NSLayoutYAxisAnchor { progress.bottomAnchor }
+    private var pageTop: NSLayoutYAxisAnchor { findBar.bottomAnchor }
+    private let findBar = FindBar(frame: .zero)
+    private var findHeight: NSLayoutConstraint!
+    private var findVisible = false
+    private let zoomBadge = NSButton()
+    private var closedTabs: [(url: URL, index: Int)] = []
+    private static let maxClosedTabs = 20
+    /// Called when the History window should open a URL; set by the app delegate.
+    var hasClosedTabs: Bool { !closedTabs.isEmpty }
 
     override init() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
@@ -60,7 +68,20 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         addressField.onSubmit = { [weak self] text in self?.submit(text) ?? false }
         addressField.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let bar = NSStackView(views: [backButton, forwardButton, reloadButton, addressField])
+        zoomBadge.bezelStyle = .inline
+        zoomBadge.controlSize = .small
+        zoomBadge.target = self
+        zoomBadge.action = #selector(resetZoom(_:))
+        zoomBadge.toolTip = "Zoom level. Click to reset to 100%"
+        zoomBadge.setAccessibilityLabel("Zoom level, click to reset")
+        zoomBadge.isHidden = true
+        findBar.isHidden = true
+        findBar.translatesAutoresizingMaskIntoConstraints = false
+        findBar.onSearch = { [weak self] text in self?.findSearch(text) }
+        findBar.onStep = { [weak self] forward in self?.findStep(forward: forward) }
+        findBar.onDone = { [weak self] in self?.hideFind() }
+
+        let bar = NSStackView(views: [backButton, forwardButton, reloadButton, addressField, zoomBadge])
         bar.orientation = .horizontal
         bar.spacing = 6
         bar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -78,7 +99,13 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         content.addSubview(tabStrip)
         content.addSubview(bar)
         content.addSubview(progress)
+        content.addSubview(findBar)
+        findHeight = findBar.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
+            findBar.topAnchor.constraint(equalTo: progress.bottomAnchor),
+            findBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            findBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            findHeight,
             tabStrip.topAnchor.constraint(equalTo: content.topAnchor),
             tabStrip.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             tabStrip.trailingAnchor.constraint(equalTo: content.trailingAnchor),
@@ -99,7 +126,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     /// Adds a tab and selects it. With `focusAddress` (new-tab shortcut) the address bar is
     /// emptied, focused and the page is not focused, so the user can type straight away.
     @discardableResult
-    private func addTab(url: URL, focusAddress: Bool) -> TabItem? {
+    private func addTab(url: URL, focusAddress: Bool, at insertAt: Int? = nil, activate: Bool = true) -> TabItem? {
         guard let content = window.contentView else { return nil }
         let item = TabItem(tab: BRTab(url: url, delegate: self))
         let page = item.tab.view
@@ -112,9 +139,19 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
             page.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             page.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
-        items.append(item)
-        select(items.count - 1, focusPage: !focusAddress)
-        if focusAddress {
+        let pos = min(max(insertAt ?? items.count, 0), items.count)
+        items.insert(item, at: pos)
+        item.zoomObservation = item.tab.observe(\.zoomPercent) { [weak self, weak item] _, _ in
+            guard let self, let item, item === self.active else { return }
+            self.refreshChrome()
+        }
+        if activate {
+            select(pos, focusPage: !focusAddress)
+        } else {
+            if pos <= activeIndex { activeIndex += 1 }
+            refreshChrome()
+        }
+        if focusAddress && activate {
             // New tab starts loading Google; show an empty, focused address bar meanwhile.
             addressField.forceText("")
             addressField.focusAndSelectAll()
@@ -125,6 +162,8 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     private func select(_ index: Int, focusPage: Bool, keepRestore: Bool = false) {
         guard items.indices.contains(index) else { return }
         if !keepRestore { restoreItem = nil }   // any other selection is the user's choice
+        if index != activeIndex { items.forEach { $0.lastPopupChild = nil } }   // end popup ordering chains
+        if findVisible && index != activeIndex { hideFind(refocus: false) }   // find state is per-tab: end it
         activeIndex = index
         for (i, item) in items.enumerated() { item.tab.view.isHidden = i != index }
         refreshChrome(resetAddress: true)
@@ -148,6 +187,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
             restoreItem = previous
         }
         items[index].isClosing = true
+        items[index].userClosed = true
         items[index].tab.close()   // removed in tabDidClose (a "Stay" keeps it)
         refreshChrome()
     }
@@ -167,6 +207,9 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         reloadButton.setAccessibilityLabel(label)
         progress.doubleValue = item.progress
         progress.isHidden = !item.isLoading
+        let zoom = Int(item.tab.zoomPercent.rounded())
+        zoomBadge.isHidden = zoom == 100
+        zoomBadge.title = "\(zoom)%"
     }
 
     // MARK: Actions (menu items go through AppDelegate)
@@ -208,6 +251,83 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         return e.isARepeat
     }
 
+    // MARK: History / recently closed
+
+    func openInNewTab(_ url: URL) {
+        addTab(url: url, focusAddress: false, at: (activeIndex >= 0 ? activeIndex + 1 : items.count))
+    }
+
+    func openInCurrentTab(_ url: URL) {
+        guard let item = active else { openInNewTab(url); return }
+        item.tab.navigate(to: url)
+        item.tab.focus()
+    }
+
+    @objc func reopenClosedTab(_ sender: Any?) {
+        if isRepeatingKey { return }
+        guard let last = closedTabs.popLast() else { return }
+        addTab(url: last.url, focusAddress: false, at: last.index)
+    }
+
+    func clearClosedTabs() { closedTabs.removeAll() }
+
+    // MARK: Find in page
+    // Done/Esc hides the bar and ends the search but leaves the active match selected
+    // on the page (stopFinding(clearSelection: false), Safari-like).
+
+    var findIsVisible: Bool { findVisible }
+
+    @objc func showFind(_ sender: Any?) {
+        guard active != nil else { return }
+        findVisible = true
+        findBar.isHidden = false
+        findHeight.constant = FindBar.height
+        findBar.focusField()
+        if !findBar.text.isEmpty { findSearch(findBar.text) }
+    }
+
+    func hideFind(refocus: Bool = true) {
+        guard findVisible else { return }
+        active?.tab.stopFinding(false)
+        hideFindUI()
+        if refocus { active?.tab.focus() }
+    }
+
+    /// Hides the bar without talking to any tab (e.g. its tab is already gone).
+    private func hideFindUI() {
+        findVisible = false
+        findBar.clearResult()
+        findBar.isHidden = true
+        findHeight.constant = 0
+    }
+
+    private func findSearch(_ text: String) {
+        guard let tab = active?.tab else { return }
+        if text.isEmpty {
+            tab.stopFinding(true)
+            findBar.clearResult()
+        } else {
+            tab.findText(text, forward: true, matchCase: false, findNext: false)
+        }
+    }
+
+    private func findStep(forward: Bool) {
+        guard let tab = active?.tab, !findBar.text.isEmpty else { return }
+        tab.findText(findBar.text, forward: forward, matchCase: false, findNext: true)
+    }
+
+    /// Find Next / Previous menu items (⌘G / ⌘⇧G).
+    func findNext(forward: Bool) {
+        if !findVisible { showFind(nil); return }
+        findStep(forward: forward)
+    }
+
+    // MARK: Zoom
+
+    @objc func zoomIn(_ sender: Any?) { active?.tab.zoomIn() }
+    @objc func zoomOut(_ sender: Any?) { active?.tab.zoomOut() }
+    @objc func resetZoom(_ sender: Any?) { active?.tab.resetZoom() }
+
     var tabCount: Int { items.count }
     var canGoBack: Bool { active?.tab.canGoBack ?? false }
     var canGoForward: Bool { active?.tab.canGoForward ?? false }
@@ -241,12 +361,18 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     func tab(_ tab: BRTab, didChangeTitle title: String) {
         guard let i = index(of: tab) else { return }
         items[i].title = title
+        if let url = items[i].url { HistoryStore.shared.updateTitle(url: url, title: title) }
         refreshChrome()
     }
 
     func tab(_ tab: BRTab, didChangeURL url: URL) {
         guard let i = index(of: tab) else { return }
         items[i].url = url
+        if items[i].lastHistoryURL != url {
+            items[i].lastHistoryURL = url
+            items[i].lastPopupChild = nil   // opener navigated: new popup chain
+            HistoryStore.shared.record(url: url, title: "")
+        }
         if i == activeIndex { addressField.setCurrent(url.absoluteString) }
         refreshChrome()
     }
@@ -272,10 +398,17 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
 
     func tabDidClose(_ tab: BRTab) {
         guard let i = index(of: tab) else { return }
+        if i == activeIndex { hideFindUI() }   // find state belonged to the tab that is going away
         tab.view.removeFromSuperview()
         let removed = items.remove(at: i)
         if restoreItem === removed { restoreItem = nil }
+        // Recently closed: only tabs the user closed (not the quit teardown), and not the last one.
+        if removed.userClosed, !items.isEmpty, let u = removed.url, HistoryStore.shouldRecord(u) {
+            closedTabs.append((u, i))
+            if closedTabs.count > BrowserWindowController.maxClosedTabs { closedTabs.removeFirst() }
+        }
         if items.isEmpty {
+            HistoryStore.shared.flush()
             activeIndex = -1
             tabStrip.update(items: items, selected: -1)
             NSApp.terminate(nil)   // idempotent; also fine during quit
@@ -300,9 +433,28 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         }
     }
 
+    func tab(_ tab: BRTab, requestsNewTabWith url: URL, inBackground background: Bool) {
+        guard let oi = index(of: tab) else {
+            addTab(url: url, focusAddress: false, activate: !background)
+            return
+        }
+        let opener = items[oi]
+        // Chrome-like: several popups from one opener stay in click order.
+        var at = oi + 1
+        if let child = opener.lastPopupChild, let ci = items.firstIndex(where: { $0 === child }), ci > oi { at = ci + 1 }
+        let created = addTab(url: url, focusAddress: false, at: at, activate: !background)
+        opener.lastPopupChild = created   // set after addTab: selecting the new tab resets chains
+    }
+
+    func tab(_ tab: BRTab, didUpdateFindResults matchCount: Int, activeMatch: Int, finalUpdate: Bool) {
+        guard findVisible, tab === active?.tab else { return }
+        findBar.setResult(current: activeMatch, total: matchCount)
+    }
+
     func tabDidCancelClose(_ tab: BRTab) {
         guard let i = index(of: tab) else { return }
         items[i].isClosing = false
+        items[i].userClosed = false
         if i == activeIndex, let r = restoreItem, let ri = items.firstIndex(where: { $0 === r }), !r.isClosing {
             select(ri, focusPage: true)
         } else {
@@ -324,20 +476,33 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         let digitCodes: [UInt16: Int] = [18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9]
         if mods == .command {
             if let n = digitCodes[event.keyCode] { return run { selectTab(number: n) } }
+            // Zoom: by key code (=, -, 0); repeat is allowed so holding the key keeps zooming.
+            switch event.keyCode {
+            case 24: zoomIn(nil); return true
+            case 27: zoomOut(nil); return true
+            case 29: if !event.isARepeat { resetZoom(nil) }; return true
+            default: break
+            }
             switch chars {
             case "t": return run { newTab(nil) }
             case "w": return run { closeActiveTab(nil) }
             case "q": return run { NSApp.terminate(nil) }
             case "l": return run { focusAddress(nil) }
+            case "y": return run { (NSApp.delegate as? AppDelegate)?.showHistory(nil) }
             default: return false
             }
         }
         if mods == [.command, .shift] {
+            if chars == "t" { return run { reopenClosedTab(nil) } }
+            if event.keyCode == 24 { zoomIn(nil); return true }   // ⌘+
             switch event.keyCode {
             case 30: return run { showNextTab(nil) }       // ]
             case 33: return run { showPreviousTab(nil) }   // [
             default: return false
             }
+        }
+        if mods == [.command, .option], chars == "i" {
+            return run { }   // DevTools: reserved now, implemented in week 7
         }
         if event.keyCode == 48 {                           // Tab
             if mods == .control { return run { showNextTab(nil) } }

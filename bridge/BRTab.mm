@@ -3,9 +3,11 @@
 
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
+#include "include/cef_find_handler.h"
 #include "include/cef_image.h"
 #include "include/cef_keyboard_handler.h"
 #include "include/cef_jsdialog_handler.h"
+#include <cmath>
 #include "include/wrapper/cef_helpers.h"
 
 typedef NS_ENUM(NSInteger, BRTabState) {
@@ -31,6 +33,7 @@ typedef NS_ENUM(NSInteger, BRTabState) {
 @property (nonatomic, readwrite) BOOL canGoBack;
 @property (nonatomic, readwrite) BOOL canGoForward;
 @property (nonatomic, readwrite, nullable) NSImage *favicon;
+@property (nonatomic, readwrite) double zoomPercent;
 - (void)br_hostViewDidMoveToWindow;
 - (void)br_afterCreated:(CefRefPtr<CefBrowser>)browser;
 - (void)br_beforeClose;
@@ -41,7 +44,9 @@ typedef NS_ENUM(NSInteger, BRTabState) {
 - (void)br_faviconDownloaded:(CefRefPtr<CefImage>)image generation:(NSUInteger)generation;
 - (void)br_progressChanged:(double)progress;
 - (void)br_loadingState:(BOOL)loading back:(BOOL)back forward:(BOOL)forward;
-- (void)br_popupToURL:(NSString *)url;
+- (void)br_popupToURL:(NSString *)url inBackground:(BOOL)background currentTab:(BOOL)currentTab;
+- (void)br_findResultCount:(int)count active:(int)active final:(BOOL)final;
+- (void)refreshZoom;
 - (void)br_unloadDialogWithCallback:(CefRefPtr<CefJSDialogCallback>)callback;
 - (void)br_closeCancelled:(BOOL)wasClosing;
 @end
@@ -90,7 +95,8 @@ class BRClient : public CefClient,
                  public CefDisplayHandler,
                  public CefLoadHandler,
                  public CefJSDialogHandler,
-                 public CefKeyboardHandler {
+                 public CefKeyboardHandler,
+                 public CefFindHandler {
  public:
   explicit BRClient(BRTab* tab) : tab_(tab) {}
 
@@ -99,6 +105,13 @@ class BRClient : public CefClient,
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
+  CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
+
+  void OnFindResult(CefRefPtr<CefBrowser>, int, int count, const CefRect&, int activeMatchOrdinal,
+                    bool finalUpdate) override {
+    CEF_REQUIRE_UI_THREAD();
+    [tab_ br_findResultCount:count active:activeMatchOrdinal final:finalUpdate];
+  }
 
   // Lets the UI claim key equivalents (Cmd-T, Cmd-W, ...) before the page sees them. Only
   // command/control chords are offered. When the delegate claims one we return true: CEF then
@@ -136,7 +149,7 @@ class BRClient : public CefClient,
   // CefLifeSpanHandler
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int,
                      const CefString& target_url, const CefString&,
-                     CefLifeSpanHandler::WindowOpenDisposition, bool user_gesture,
+                     CefLifeSpanHandler::WindowOpenDisposition disposition, bool user_gesture,
                      const CefPopupFeatures&, CefWindowInfo&,
                      CefRefPtr<CefClient>&, CefBrowserSettings&,
                      CefRefPtr<CefDictionaryValue>&, bool*) override {
@@ -145,7 +158,10 @@ class BRClient : public CefClient,
     BRTab* tab = tab_;
     if (tab && user_gesture && url.length && ![url isEqualToString:@"about:blank"]) {
       __weak BRTab* weakTab = tab;
-      dispatch_async(dispatch_get_main_queue(), ^{ [weakTab br_popupToURL:url]; });
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [weakTab br_popupToURL:url inBackground:disposition == CEF_WOD_NEW_BACKGROUND_TAB
+                                                  currentTab:disposition == CEF_WOD_CURRENT_TAB];
+      });
     }
     return true;  // cancel the popup
   }
@@ -234,6 +250,7 @@ class BRClient : public CefClient,
     _delegate = delegate;
     _initialURL = url;
     _title = @"";
+    _zoomPercent = 100;
     _queued = [NSMutableArray array];
     _hostView = [[BRHostView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)];
     _hostView.tab = self;
@@ -429,10 +446,75 @@ class BRClient : public CefClient,
 
 #pragma mark - CEF event handling (main thread == CEF UI thread)
 
-- (void)br_popupToURL:(NSString *)url {
+// Popup policy: the CEF popup is always cancelled. Current-tab dispositions (or a delegate that
+// cannot open tabs) load in this tab; everything else asks the UI for a new tab.
+- (void)br_popupToURL:(NSString *)url inBackground:(BOOL)background currentTab:(BOOL)currentTab {
+  if (_state == BRTabStateClosed || _closeRequested) return;
   NSURL *u = [NSURL URLWithString:url];
-  if (u) [self navigateTo:u];
+  if (!u) return;
+  id<BRTabDelegate> d = _delegate;
+  if (!currentTab && [d respondsToSelector:@selector(tab:requestsNewTabWithURL:inBackground:)]) {
+    [d tab:self requestsNewTabWithURL:u inBackground:background];
+  } else {
+    [self navigateTo:u];
+  }
 }
+
+#pragma mark - Find
+
+- (void)findText:(NSString *)text forward:(BOOL)forward matchCase:(BOOL)matchCase findNext:(BOOL)findNext {
+  if (text.length == 0) {
+    [self stopFinding:YES];
+    return;
+  }
+  NSString *t = [text copy];
+  [self whenReady:^(CefRefPtr<CefBrowser> b) {
+    b->GetHost()->Find(CefString(t.UTF8String), forward, matchCase, findNext);
+  }];
+}
+
+- (void)stopFinding:(BOOL)clearSelection {
+  [self whenReady:^(CefRefPtr<CefBrowser> b) { b->GetHost()->StopFinding(clearSelection); }];
+}
+
+- (void)br_findResultCount:(int)count active:(int)active final:(BOOL)final {
+  id<BRTabDelegate> d = _delegate;
+  if ([d respondsToSelector:@selector(tab:didUpdateFindResults:activeMatch:finalUpdate:)]) {
+    [d tab:self didUpdateFindResults:count activeMatch:active finalUpdate:final];
+  }
+}
+
+#pragma mark - Zoom
+
+// CEF applies zoom commands asynchronously from the UI thread's point of view, so the percent
+// is re-read on the next main-queue turn and again after 150 ms; it is also re-read on every
+// OnLoadingStateChange because Chromium zoom is per host and can change on navigation.
+- (void)refreshZoom {
+  if (!_browser) return;
+  double level = _browser->GetHost()->GetZoomLevel();
+  double pct = round(100.0 * pow(1.2, level));
+  if (pct != self.zoomPercent) self.zoomPercent = pct;
+}
+
+// Zoom is per host and applied at commit: before the first main-frame commit (no url yet) a
+// command would hit the initial host and be replaced, so it is ignored. After a command, every
+// live tab's percent is refreshed because tabs on the same host change together.
+- (void)zoomCommand:(cef_zoom_command_t)cmd {
+  if (!self.url) return;
+  [self whenReady:^(CefRefPtr<CefBrowser> b) {
+    if (b->GetHost()->CanZoom(cmd)) b->GetHost()->Zoom(cmd);
+  }];
+  void (^refreshAll)(void) = ^{
+    for (BRTab *t in [BREngine liveTabs]) [t refreshZoom];
+  };
+  dispatch_async(dispatch_get_main_queue(), refreshAll);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(),
+                 refreshAll);
+}
+
+- (void)zoomIn { [self zoomCommand:CEF_ZOOM_COMMAND_IN]; }
+- (void)zoomOut { [self zoomCommand:CEF_ZOOM_COMMAND_OUT]; }
+- (void)resetZoom { [self zoomCommand:CEF_ZOOM_COMMAND_RESET]; }
 
 - (void)br_titleChanged:(NSString *)title {
   self.title = title;
@@ -539,6 +621,7 @@ static NSString *FaviconKey(NSString *url) {
   self.isLoading = loading;
   self.canGoBack = back;
   self.canGoForward = forward;
+  [self refreshZoom];
   id<BRTabDelegate> d = _delegate;
   if ([d respondsToSelector:@selector(tab:didChangeLoadingState:)]) {
     [d tab:self didChangeLoadingState:loading];

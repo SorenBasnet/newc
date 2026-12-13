@@ -103,6 +103,10 @@ void QuitLoopIfDone() {
   if (!g_loop_quit) g_quitting = NO;
 }
 
++ (NSArray<BRTab *> *)liveTabs {
+  return [Tabs() copy];
+}
+
 + (BOOL)isQuitting {
   return g_quitting;
 }
