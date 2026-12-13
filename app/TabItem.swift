@@ -18,6 +18,8 @@ final class TabItem {
     var lastHistoryURL: URL?
     /// Last tab this one opened as a popup (for click-order insertion).
     weak var lastPopupChild: TabItem?
+    /// Permission requests waiting for an answer (oldest first).
+    var pendingPermissions: [PendingPermission] = []
     var zoomObservation: NSKeyValueObservation?
 
     init(tab: BRTab) { self.tab = tab }

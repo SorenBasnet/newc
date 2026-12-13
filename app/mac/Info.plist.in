@@ -27,6 +27,14 @@
 	</dict>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>A website you visit wants to use your camera.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A website you visit wants to use your microphone.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>A website you visit wants to know your location.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>A website you visit wants to know your location.</string>
 	<key>NSPrincipalClass</key>
 	<string>BRApplication</string>
 	<key>NSHighResolutionCapable</key>

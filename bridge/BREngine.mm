@@ -1,5 +1,10 @@
 #import "BREngine.h"
 #import "BRInternal.h"
+#import "BRClientHandlers.h"
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include "include/cef_app.h"
 #include "include/wrapper/cef_library_loader.h"
@@ -39,6 +44,71 @@ void QuitLoopIfDone() {
   return YES;
 }
 
+// Profile wipe (scheduleProfileWipeOnNextLaunch): the marker file lives in the app support
+// directory. At launch, before CefInitialize, everything in that directory is deleted except
+// the marker and our own *.json app files (history.json, permissions.json, ...). That removes
+// the CEF profile ("Default": cookies, cache, local storage, ...) and CEF's root state files
+// ("Local State", crash/shader caches, ...).
+static NSString* const kWipeMarker = @"wipe-profile-on-next-launch";
+
+static NSURL* SupportDir() {
+  NSURL* support = [[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory
+                                                          inDomain:NSUserDomainMask
+                                                 appropriateForURL:nil
+                                                            create:YES
+                                                             error:nil];
+  return [support URLByAppendingPathComponent:@"newc" isDirectory:YES];
+}
+
++ (id<BRDownloadDelegate>)downloadDelegate { return BRGetDownloadDelegate(); }
++ (void)setDownloadDelegate:(id<BRDownloadDelegate>)delegate { BRSetDownloadDelegate(delegate); }
++ (void)cancelDownload:(uint32_t)downloadId { BRCancelDownload(downloadId); }
++ (void)pauseDownload:(uint32_t)downloadId { BRPauseDownload(downloadId); }
++ (void)resumeDownload:(uint32_t)downloadId { BRResumeDownload(downloadId); }
++ (NSArray<BRDownloadInfo *> *)activeDownloads { return BRActiveDownloads(); }
++ (void)clearCookiesWithCompletion:(void (^)(void))completion { BRClearCookies(completion); }
++ (void)clearCacheWithCompletion:(void (^)(void))completion { BRClearCache(completion); }
+
++ (void)scheduleProfileWipeOnNextLaunch {
+  NSURL* dir = SupportDir();
+  if (!dir) return;
+  [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES
+                                            attributes:nil error:nil];
+  [@"" writeToURL:[dir URLByAppendingPathComponent:kWipeMarker] atomically:YES
+         encoding:NSUTF8StringEncoding error:nil];
+}
+
+// Exclusive advisory lock held for the whole process lifetime by every instance, so a second
+// instance can neither wipe the profile under a running one nor be wiped by one.
+static NSString* const kLockFile = @".newc-profile.lock";
+static int g_lock_fd = -1;
+
+static bool TakeProfileLock(NSURL* dir) {
+  if (g_lock_fd >= 0) return true;
+  int fd = open([dir URLByAppendingPathComponent:kLockFile].path.fileSystemRepresentation,
+                O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    close(fd);
+    return false;
+  }
+  g_lock_fd = fd;  // never closed: released by the OS at exit
+  return true;
+}
+
+static void WipeProfileIfScheduled(NSURL* dir) {
+  NSFileManager* fm = [NSFileManager defaultManager];
+  NSURL* marker = [dir URLByAppendingPathComponent:kWipeMarker];
+  if (![fm fileExistsAtPath:marker.path]) return;
+  for (NSURL* item in [fm contentsOfDirectoryAtURL:dir includingPropertiesForKeys:nil options:0 error:nil]) {
+    if ([item.lastPathComponent isEqualToString:kWipeMarker]) continue;
+    if ([item.lastPathComponent isEqualToString:kLockFile]) continue;
+    if ([item.pathExtension isEqualToString:@"json"]) continue;
+    [fm removeItemAtURL:item error:nil];
+  }
+  [fm removeItemAtURL:marker error:nil];
+}
+
 + (BOOL)initializeWithArgc:(int)argc argv:(char **)argv {
   if (!g_loader || g_initialized) return NO;
   CefMainArgs main_args(argc, argv);
@@ -54,6 +124,8 @@ void QuitLoopIfDone() {
                              withIntermediateDirectories:YES
                                               attributes:nil
                                                    error:nil];
+    // Wipe only while holding the profile lock; otherwise keep the marker for a later launch.
+    if (TakeProfileLock(dir)) WipeProfileIfScheduled(dir);
     CefString(&settings.root_cache_path).FromString(dir.path.UTF8String);
     CefString(&settings.cache_path).FromString([dir URLByAppendingPathComponent:@"Default"].path.UTF8String);
   }

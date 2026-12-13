@@ -33,7 +33,7 @@ set(HELPER_SRCS helper/process_helper_mac.cc)
 # --- Main app (Swift) ----------------------------------------------------
 set(EXECUTABLE_NAME "${NEWC_TARGET}")
 set(PRODUCT_NAME "${NEWC_TARGET}")
-add_executable(${NEWC_TARGET} MACOSX_BUNDLE app/main.swift app/AppDelegate.swift app/BrowserWindowController.swift app/AddressBar.swift app/MainMenu.swift app/TabItem.swift app/TabStripView.swift app/HistoryStore.swift app/HistoryWindowController.swift app/FindBar.swift)
+add_executable(${NEWC_TARGET} MACOSX_BUNDLE app/main.swift app/AppDelegate.swift app/BrowserWindowController.swift app/AddressBar.swift app/MainMenu.swift app/TabItem.swift app/TabStripView.swift app/HistoryStore.swift app/HistoryWindowController.swift app/FindBar.swift app/Preferences.swift app/SettingsWindowController.swift app/DownloadManager.swift app/DownloadsWindowController.swift app/PermissionStore.swift app/PermissionPrompt.swift)
 # Not SET_EXECUTABLE_TARGET_PROPERTIES: CEF's C++ compiler flags are not valid for swiftc.
 target_compile_options(${NEWC_TARGET} PRIVATE
   "SHELL:-import-objc-header ${CMAKE_CURRENT_SOURCE_DIR}/bridge/newc-Bridging-Header.h")
@@ -49,6 +49,8 @@ set_target_properties(${NEWC_TARGET} PROPERTIES
 COPY_MAC_FRAMEWORK("${NEWC_TARGET}" "${CEF_BINARY_DIR}" "${NEWC_APP}")
 
 set(_helper_stamps)
+# The helper plists are generated at configure time: re-configure when the template changes.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/app/mac/helper-Info.plist.in")
 foreach(_suffix_list ${CEF_HELPER_APP_SUFFIXES})
   string(REPLACE ":" ";" _suffix_list ${_suffix_list})
   list(GET _suffix_list 0 _name_suffix)
@@ -86,7 +88,7 @@ foreach(_suffix_list ${CEF_HELPER_APP_SUFFIXES})
             "${CEF_TARGET_OUT_DIR}/${_helper_output_name}.app"
             "${NEWC_APP}/Contents/Frameworks/${_helper_output_name}.app"
     COMMAND ${CMAKE_COMMAND} -E touch ${_helper_stamp}
-    DEPENDS ${_helper_target}
+    DEPENDS ${_helper_target} ${_helper_info_plist}
     VERBATIM)
   list(APPEND _helper_stamps ${_helper_stamp})
 endforeach()

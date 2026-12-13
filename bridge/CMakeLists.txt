@@ -8,6 +8,8 @@ add_library(newc_bridge STATIC
   BREngine.mm
   BRApplication.mm
   BRTab.mm
+  BRDownloads.mm
+  BRClientHandlers.h
   )
 SET_LIBRARY_TARGET_PROPERTIES(newc_bridge)
 target_include_directories(newc_bridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

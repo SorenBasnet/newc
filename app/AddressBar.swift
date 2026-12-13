@@ -27,9 +27,7 @@ enum AddressNormalizer {
         }
 
         // 3. Search.
-        var comps = URLComponents(string: "https://www.google.com/search")!
-        comps.queryItems = [URLQueryItem(name: "q", value: text)]
-        return comps.url
+        return Preferences.shared.searchEngine.searchURL(for: text)
     }
 
     /// "http" for local/loopback/IP hosts, "https" for other hosts, nil if not host-like.
@@ -75,7 +73,7 @@ enum AddressNormalizer {
         ]
         for (i, want) in cases { assert(url(from: i)?.absoluteString == want, i) }
         for i in ["site:example.com", "define:word", "hello world", "cats"] {
-            assert(url(from: i)?.host == "www.google.com", i)
+            assert(url(from: i)?.absoluteString == Preferences.shared.searchEngine.searchURL(for: i).absoluteString, i)
         }
     }
 #endif

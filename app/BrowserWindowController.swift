@@ -16,7 +16,11 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     private let progress = NSProgressIndicator()
     /// Tab that was active before a background tab was selected just to close it; restored after.
     private var restoreItem: TabItem?
-    private let homeURL = URL(string: "https://www.google.com")!
+    private var homeURL: URL { Preferences.shared.homepage }
+    private let downloadsButton = DownloadsButton()
+    private var downloadsPopover: NSPopover?
+    private var permissionPopover: NSPopover?
+    private var shownPermissionId: UInt64?
     private var pageTop: NSLayoutYAxisAnchor { findBar.bottomAnchor }
     private let findBar = FindBar(frame: .zero)
     private var findHeight: NSLayoutConstraint!
@@ -42,6 +46,9 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         window.center()
         window.makeKeyAndOrderFront(nil)
         addTab(url: homeURL, focusAddress: false)
+        NotificationCenter.default.addObserver(self, selector: #selector(downloadsChanged(_:)),
+                                               name: .downloadsDidChange, object: nil)
+        updateDownloadsButton()
     }
 
     private static func barButton(_ symbol: String, _ label: String) -> NSButton {
@@ -81,7 +88,19 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         findBar.onStep = { [weak self] forward in self?.findStep(forward: forward) }
         findBar.onDone = { [weak self] in self?.hideFind() }
 
-        let bar = NSStackView(views: [backButton, forwardButton, reloadButton, addressField, zoomBadge])
+        downloadsButton.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "Downloads")
+        downloadsButton.isBordered = false
+        downloadsButton.imagePosition = .imageOnly
+        downloadsButton.toolTip = "Downloads"
+        downloadsButton.setAccessibilityLabel("Downloads")
+        downloadsButton.target = self
+        downloadsButton.action = #selector(showDownloads(_:))
+        downloadsButton.isHidden = true
+        downloadsButton.translatesAutoresizingMaskIntoConstraints = false
+        downloadsButton.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        downloadsButton.heightAnchor.constraint(equalToConstant: 28).isActive = true
+
+        let bar = NSStackView(views: [backButton, forwardButton, reloadButton, addressField, zoomBadge, downloadsButton])
         bar.orientation = .horizontal
         bar.spacing = 6
         bar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -164,19 +183,45 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         if !keepRestore { restoreItem = nil }   // any other selection is the user's choice
         if index != activeIndex { items.forEach { $0.lastPopupChild = nil } }   // end popup ordering chains
         if findVisible && index != activeIndex { hideFind(refocus: false) }   // find state is per-tab: end it
+        if index != activeIndex { closePermissionPopover() }   // prompts belong to their tab; queued ones stay
         activeIndex = index
         for (i, item) in items.enumerated() { item.tab.view.isHidden = i != index }
         refreshChrome(resetAddress: true)
         if focusPage { items[index].tab.focus() }
+        showNextPermissionPrompt()
     }
 
     private func index(of tab: BRTab) -> Int? { items.firstIndex { $0.tab === tab } }
 
-    private func closeTab(at index: Int) {
+    /// `automatic`: closed by us (finished download-only tab): no prompt, not "recently closed".
+    private func closeTab(at index: Int, automatic: Bool = false) {
         guard items.indices.contains(index) else { return }
-        let others = items.enumerated().filter { $0.offset != index && !$0.element.isClosing }
+        let item = items[index]   // indices can go stale during the modal alert below: hold the item
+        let others = items.filter { $0 !== item && !$0.isClosing }
         if others.isEmpty {
-            // Closing the last live tab closes the window, which in this app quits.
+            // Closing the last live tab closes the window, which in this app quits
+            // (the app delegate asks about running downloads).
+            NSApp.terminate(nil)
+            return
+        }
+        if !automatic {
+            let running = DownloadManager.shared.activeDownloads(for: item.tab)
+            if !running.isEmpty {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = running.count == 1
+                    ? "This tab has 1 download in progress."
+                    : "This tab has \(running.count) downloads in progress."
+                alert.informativeText = "Close it and cancel them?"
+                alert.addButton(withTitle: "Close and Cancel")
+                alert.addButton(withTitle: "Keep Tab")
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                running.forEach { BREngine.cancelDownload($0.downloadId) }
+            }
+        }
+        // Re-validate: the tab may have closed or the tab set changed while the alert was up.
+        guard let index = items.firstIndex(where: { $0 === item }), !item.isClosing else { return }
+        if !items.contains(where: { $0 !== item && !$0.isClosing }) {
             NSApp.terminate(nil)
             return
         }
@@ -187,7 +232,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
             restoreItem = previous
         }
         items[index].isClosing = true
-        items[index].userClosed = true
+        items[index].userClosed = !automatic
         items[index].tab.close()   // removed in tabDidClose (a "Stay" keeps it)
         refreshChrome()
     }
@@ -368,6 +413,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     func tab(_ tab: BRTab, didChangeURL url: URL) {
         guard let i = index(of: tab) else { return }
         items[i].url = url
+        dismissPermissions(of: i, notMatching: url)
         if items[i].lastHistoryURL != url {
             items[i].lastHistoryURL = url
             items[i].lastPopupChild = nil   // opener navigated: new popup chain
@@ -398,7 +444,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
 
     func tabDidClose(_ tab: BRTab) {
         guard let i = index(of: tab) else { return }
-        if i == activeIndex { hideFindUI() }   // find state belonged to the tab that is going away
+        if i == activeIndex { hideFindUI(); closePermissionPopover() }   // find state belonged to the tab that is going away
         tab.view.removeFromSuperview()
         let removed = items.remove(at: i)
         if restoreItem === removed { restoreItem = nil }
@@ -449,6 +495,108 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     func tab(_ tab: BRTab, didUpdateFindResults matchCount: Int, activeMatch: Int, finalUpdate: Bool) {
         guard findVisible, tab === active?.tab else { return }
         findBar.setResult(current: activeMatch, total: matchCount)
+    }
+
+    // MARK: Permissions
+
+    func tab(_ tab: BRTab, requestsPermission kinds: BRPermissionKind, origin: String,
+             requestId: UInt64, decide: @escaping (BRPermissionDecision) -> Void) {
+        if let allowed = PermissionStore.shared.decision(origin: origin, kinds: kinds) {
+            decide(allowed ? .allow : .deny)
+            return
+        }
+        guard let i = index(of: tab) else { decide(.dismiss); return }
+        items[i].pendingPermissions.append(PendingPermission(requestId: requestId, kinds: kinds, origin: origin, decide: decide))
+        if i == activeIndex { showNextPermissionPrompt() }
+    }
+
+    func tab(_ tab: BRTab, permissionRequestCancelled requestId: UInt64) {
+        guard let i = index(of: tab) else { return }
+        items[i].pendingPermissions.removeAll { $0.requestId == requestId }
+        if i == activeIndex, shownPermissionId == requestId {
+            closePermissionPopover()
+            showNextPermissionPrompt()
+        }
+    }
+
+    private static func originKey(_ s: String) -> String {
+        guard let u = URL(string: s), let scheme = u.scheme?.lowercased(), let host = u.host?.lowercased() else {
+            return s.lowercased()
+        }
+        return "\(scheme)://\(host)" + (u.port.map { ":\($0)" } ?? "")
+    }
+
+    /// Media prompts get no dismiss callback from the engine, so a navigation to another
+    /// origin answers that tab's pending prompts with .dismiss.
+    private func dismissPermissions(of i: Int, notMatching url: URL) {
+        let now = BrowserWindowController.originKey(url.absoluteString)
+        let stale = items[i].pendingPermissions.filter { BrowserWindowController.originKey($0.origin) != now }
+        guard !stale.isEmpty else { return }
+        let ids = Set(stale.map { $0.requestId })
+        items[i].pendingPermissions.removeAll { ids.contains($0.requestId) }
+        let showing = i == activeIndex && shownPermissionId.map(ids.contains) == true
+        if showing { closePermissionPopover() }
+        stale.forEach { $0.decide(.dismiss) }
+        if showing { showNextPermissionPrompt() }
+    }
+
+    private func closePermissionPopover() {
+        permissionPopover?.close()
+        permissionPopover = nil
+        shownPermissionId = nil
+    }
+
+    /// Shows the oldest queued request of the ACTIVE tab, anchored under the address bar.
+    private func showNextPermissionPrompt() {
+        guard permissionPopover == nil, window.isVisible, let item = active,
+              let request = item.pendingPermissions.first else { return }
+        let vc = PermissionPromptViewController(
+            message: PermissionPrompt.message(origin: request.origin, kinds: request.kinds),
+            canRemember: request.kinds != .other
+        ) { [weak self, weak item] decision, remember in
+            guard let self else { return }
+            item?.pendingPermissions.removeAll { $0.requestId == request.requestId }
+            self.closePermissionPopover()
+            if remember && decision != .dismiss {
+                PermissionStore.shared.set(origin: request.origin, kinds: request.kinds, allowed: decision == .allow)
+            }
+            request.decide(decision)
+            self.showNextPermissionPrompt()
+        }
+        let popover = NSPopover()
+        popover.behavior = .applicationDefined   // stays until answered or the tab changes
+        popover.contentViewController = vc
+        popover.show(relativeTo: addressField.bounds, of: addressField, preferredEdge: .maxY)
+        permissionPopover = popover
+        shownPermissionId = request.requestId
+    }
+
+    // MARK: Downloads
+
+    @objc func showDownloads(_ sender: Any?) {
+        if let p = downloadsPopover, p.isShown { p.close(); return }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = DownloadsViewController()
+        let anchor: NSView = downloadsButton.isHidden ? addressField : downloadsButton
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        downloadsPopover = popover
+    }
+
+    @objc private func downloadsChanged(_ note: Notification) {
+        updateDownloadsButton()
+        // A tab that never committed a page and only started a download closes when it finishes.
+        guard let info = note.object as? BRDownloadInfo,
+              [.complete, .canceled, .interrupted].contains(info.state),
+              let tab = info.tab, let i = index(of: tab), items[i].url == nil,
+              !items[i].isClosing, items.count > 1 else { return }
+        closeTab(at: i, automatic: true)
+    }
+
+    private func updateDownloadsButton() {
+        let manager = DownloadManager.shared
+        downloadsButton.isHidden = manager.visibleDownloads.isEmpty
+        downloadsButton.ringProgress = manager.aggregateProgress
     }
 
     func tabDidCancelClose(_ tab: BRTab) {

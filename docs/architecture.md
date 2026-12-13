@@ -64,7 +64,10 @@ is in progress are closed immediately.
 itself (removed from its host view, deferred to the next main-queue turn). Returning `false`
 makes CEF send `performClose:` to the NSWindow, which is wrong for us: a window may hold
 several tabs, and closing a tab must not close its window (it also hung the quit flow). `applicationShouldTerminate:`
-is never reached and Swift must not implement a competing quit path.
+is a veto hook only (week 6): `-[BRApplication terminate:]` calls it first; `NSTerminateNow`
+proceeds to `requestQuit`, `NSTerminateCancel` aborts (used to confirm quitting with downloads in
+progress). `NSTerminateLater` is not supported. Swift must not quit any other way. `terminate:` ignores re-entrant calls while the veto is
+being decided (e.g. a second Cmd-Q while the alert is up).
 
 ### Tabs
 
@@ -102,6 +105,48 @@ hopping from CEF threads to the main thread.
 | `tabDidClose:` | The underlying browser is fully destroyed; Swift may release the tab. |
 
 Swift name of the URL callback: `tab(_:didChangeURL:)`.
+
+### Downloads and permissions (Phase 3, week 6)
+
+Public types in `bridge/BRDownloads.h`; calls on `BREngine` and `BRTabDelegate`.
+
+**Downloads** (`CefDownloadHandler`, UI = main thread). Without a handler Alloy cancels downloads.
+- `BREngine.downloadDelegate` gets `downloadWantsToStart:decide:` (from `OnBeforeDownload`) and
+  `downloadDidUpdate:` (from `OnDownloadUpdated`; may arrive before the start decision; rows
+  without `fullPath` are not shown). CEF does not uniquify names: the bridge picks
+  `name.ext`, `name (1).ext`, ... in the chosen folder, also avoiding paths of downloads in flight.
+- `cancel/pause/resumeDownload:` use the retained `CefDownloadItemCallback`.
+- CEF stops reporting progress for a download once its tab's browser is destroyed, but does not
+  stop the download. So when a browser closes, the bridge cancels its unfinished downloads
+  (retained item callback) and reports them as Canceled. Also:
+  closing a tab with downloads in progress asks first ("Close tab and cancel N downloads?");
+  a tab that never committed a page and only started a download (e.g. a `target=_blank`
+  download link) is closed by Swift automatically when its downloads finish; quitting with
+  downloads in progress asks first and cancels them before `requestQuit`.
+
+**Permissions** (`CefPermissionHandler`). Both callbacks map to `tab:requestsPermission:origin:requestId:decide:`.
+- Camera/mic: `OnRequestMediaAccessPermission`; Allow returns exactly the requested media mask
+  (partial grants are invalid), Deny returns none. Screen capture (`DESKTOP_*`) is denied.
+- Others: `OnShowPermissionPrompt` (`CEF_PERMISSION_TYPE_*` bitmask → `BRPermissionKind`);
+  `OnDismissPermissionPrompt` → `permissionRequestCancelled:`. Notifications are denied
+  (Alloy has no notification UI). One request may carry several kinds; the answer covers all.
+  Notifications mixed into a request are not shown to the user, but CEF's ACCEPT covers the
+  whole request, so allowing such a request also grants notifications (invisible in Alloy today).
+- Request ids are unique across all tabs. Media requests have no dismiss callback: Swift
+  dismisses its own queued/shown media prompts for a tab when that tab navigates to another origin.
+- Remembered decisions are never stored for kind "other".
+- If `decide` is never called, the bridge answers Deny/Dismiss when the tab closes.
+- Remembered decisions are app data: Swift stores origin + kind → allow/deny
+  (`~/Library/Application Support/newc/permissions.json`) and answers repeat requests itself.
+- macOS: the main app's and helpers' Info.plist declare `NSCameraUsageDescription`,
+  `NSMicrophoneUsageDescription`, `NSLocationUsageDescription`,
+  `NSLocationWhenInUseUsageDescription` (without them macOS kills the app on first capture).
+
+**Browsing data:** `clearCookies` (`CefCookieManager::DeleteCookies`), `clearCache`
+(`CefRequestContext::ClearHttpCache`); full site data via `scheduleProfileWipeOnNextLaunch`
+(the profile directory is deleted in `initializeWithArgc:` before `CefInitialize`, only if no
+other newc instance holds the profile: an exclusive lock is taken first; otherwise the wipe is
+postponed and the marker kept).
 
 ### History (Phase 3)
 

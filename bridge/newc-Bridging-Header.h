@@ -4,3 +4,4 @@
 #import "BRApplication.h"
 #import "BREngine.h"
 #import "BRTab.h"
+#import "BRDownloads.h"

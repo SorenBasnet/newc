@@ -3,6 +3,7 @@
 
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
+#import "BRClientHandlers.h"
 #include "include/cef_find_handler.h"
 #include "include/cef_image.h"
 #include "include/cef_keyboard_handler.h"
@@ -98,7 +99,11 @@ class BRClient : public CefClient,
                  public CefKeyboardHandler,
                  public CefFindHandler {
  public:
-  explicit BRClient(BRTab* tab) : tab_(tab) {}
+  explicit BRClient(BRTab* tab)
+      : tab_(tab), download_(BRMakeDownloadHandler(tab)), permission_(BRMakePermissionHandler(tab)) {}
+
+  CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return download_; }
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return permission_; }
 
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
@@ -184,6 +189,8 @@ class BRClient : public CefClient,
 
   void OnBeforeClose(CefRefPtr<CefBrowser>) override {
     CEF_REQUIRE_UI_THREAD();
+    permission_->CancelAll();  // before tabDidClose: so the UI can drop prompts
+    download_->TabClosed();
     [tab_ br_beforeClose];
     tab_ = nil;
   }
@@ -224,6 +231,8 @@ class BRClient : public CefClient,
   }
 
   __weak BRTab* tab_;
+  CefRefPtr<BRDownloadHandlerBase> download_;
+  CefRefPtr<BRPermissionHandlerBase> permission_;
   IMPLEMENT_REFCOUNTING(BRClient);
   DISALLOW_COPY_AND_ASSIGN(BRClient);
 };

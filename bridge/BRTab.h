@@ -1,6 +1,7 @@
 // Public bridge header: plain Objective-C, no C++ or CEF types (Swift imports it).
 // Contract: docs/architecture.md, "Tabs" and "Callbacks".
 #import <AppKit/AppKit.h>
+#import "BRDownloads.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -26,6 +27,15 @@ NS_ASSUME_NONNULL_BEGIN
 /// Find-in-page results for the current search (CefFindHandler::OnFindResult).
 /// `activeMatch` is 1-based (0 = none). `finalUpdate` is YES when counting is complete.
 - (void)tab:(BRTab *)tab didUpdateFindResults:(NSInteger)matchCount activeMatch:(NSInteger)activeMatch finalUpdate:(BOOL)finalUpdate;
+/// A site asks for permission (camera/mic via OnRequestMediaAccessPermission, the rest via
+/// OnShowPermissionPrompt). `origin` is the requesting origin, e.g. https://meet.example.com.
+/// Call `decide` exactly once, now or later. Not implemented → denied.
+/// Notifications and screen capture are denied by the bridge without asking.
+- (void)tab:(BRTab *)tab requestsPermission:(BRPermissionKind)kinds origin:(NSString *)origin
+  requestId:(uint64_t)requestId decide:(void (^)(BRPermissionDecision decision))decide;
+/// The request went away without an answer (navigation, tab closed): remove its prompt.
+/// A late call to its `decide` block is ignored.
+- (void)tab:(BRTab *)tab permissionRequestCancelled:(uint64_t)requestId;
 /// A close was cancelled by the page's beforeunload prompt ("Stay"). The tab is open and usable.
 - (void)tabDidCancelClose:(BRTab *)tab;
 /// The browser is fully destroyed. Swift may release the tab now.

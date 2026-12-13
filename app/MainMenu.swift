@@ -4,12 +4,13 @@ import AppKit
 enum MainMenu {
     static func build(target: AnyObject) -> NSMenu {
         let main = NSMenu()
-        main.addItem(submenuItem(appMenu()))
+        main.addItem(submenuItem(appMenu(target)))
         main.addItem(submenuItem(fileMenu(target)))
         main.addItem(submenuItem(editMenu(target)))
         main.addItem(submenuItem(viewMenu(target)))
         main.addItem(submenuItem(historyMenu(target)))
         main.addItem(submenuItem(tabMenu(target)))
+        main.addItem(submenuItem(windowMenu(target)))
         return main
     }
 
@@ -29,9 +30,11 @@ enum MainMenu {
         return item
     }
 
-    private static func appMenu() -> NSMenu {
+    private static func appMenu(_ target: AnyObject) -> NSMenu {
         let m = NSMenu(title: "newc")
         add(m, "About newc", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), "", target: NSApp)
+        m.addItem(.separator())
+        add(m, "Settings…", #selector(AppDelegate.showSettings(_:)), ",", target: target)
         m.addItem(.separator())
         add(m, "Quit newc", #selector(NSApplication.terminate(_:)), "q", target: NSApp)
         return m
@@ -86,6 +89,12 @@ enum MainMenu {
         add(m, "Reopen Closed Tab", #selector(AppDelegate.reopenClosedTab(_:)), "t", mods: [.command, .shift], target: t)
         add(m, "Clear History…", #selector(AppDelegate.clearHistory(_:)), "", target: t)
         m.delegate = t as? NSMenuDelegate
+        return m
+    }
+
+    private static func windowMenu(_ t: AnyObject) -> NSMenu {
+        let m = NSMenu(title: "Window")
+        add(m, "Downloads", #selector(AppDelegate.showDownloads(_:)), "l", mods: [.command, .option], target: t)
         return m
     }
 

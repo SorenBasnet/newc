@@ -1,6 +1,7 @@
 // Public bridge header: plain Objective-C, no C++ or CEF types (Swift imports it).
 // Contract: docs/architecture.md, "Engine lifecycle".
 #import <Foundation/Foundation.h>
+#import "BRDownloads.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -17,6 +18,20 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// CefShutdown(). Only after runMessageLoop returns.
 + (void)shutdown;
+
+/// Receives every download (main thread). Weak.
+@property (class, nonatomic, weak, nullable) id<BRDownloadDelegate> downloadDelegate;
++ (void)cancelDownload:(uint32_t)downloadId;
++ (void)pauseDownload:(uint32_t)downloadId;
++ (void)resumeDownload:(uint32_t)downloadId;
+/// Downloads in progress or paused, newest last.
++ (NSArray<BRDownloadInfo *> *)activeDownloads;
+
+/// Browsing data. Completion blocks run on the main thread.
++ (void)clearCookiesWithCompletion:(nullable void (^)(void))completion;
++ (void)clearCacheWithCompletion:(nullable void (^)(void))completion;
+/// Delete the whole profile (cookies, cache, site storage) at the next launch, before CEF starts.
++ (void)scheduleProfileWipeOnNextLaunch;
 
 /// Close all live tabs, then quit the message loop. Safe to call repeatedly: each call
 /// re-issues close on tabs still alive (e.g. after the user chose "Stay").

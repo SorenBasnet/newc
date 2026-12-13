@@ -2,12 +2,14 @@ import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     private var browser: BrowserWindowController?
+    private var isAskingToQuit = false
     private var historyWindow: HistoryWindowController?
     private static let dynamicHistoryTag = 1000
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.mainMenu = MainMenu.build(target: self)
+        BREngine.downloadDelegate = DownloadManager.shared
         browser = BrowserWindowController()
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -24,6 +26,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func nextTab(_ sender: Any?) { browser?.showNextTab(sender) }
     @objc func previousTab(_ sender: Any?) { browser?.showPreviousTab(sender) }
     @objc func selectTabByNumber(_ sender: NSMenuItem) { browser?.selectTab(number: sender.tag) }
+
+    @objc func showSettings(_ sender: Any?) { SettingsWindowController.shared.show() }
+    @objc func showDownloads(_ sender: Any?) { browser?.showDownloads(sender) }
+
+    /// Quit asks first when downloads are running; Cancel aborts the quit.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isAskingToQuit { return .terminateCancel }   // re-entrant call while the alert is up
+        let active = BREngine.activeDownloads().filter { $0.fullPath != nil }
+        guard !active.isEmpty else { return .terminateNow }
+        isAskingToQuit = true
+        defer { isAskingToQuit = false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = active.count == 1 ? "Quit and cancel 1 download?" : "Quit and cancel \(active.count) downloads?"
+        alert.informativeText = "Downloads in progress will be lost."
+        alert.addButton(withTitle: "Quit and Cancel")
+        alert.addButton(withTitle: "Don't Quit")
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        active.forEach { BREngine.cancelDownload($0.downloadId) }
+        return .terminateNow
+    }
 
     // Find, zoom, history.
     @objc func showFind(_ sender: Any?) { browser?.showFind(sender) }
@@ -90,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(showFind(_:)), #selector(zoomIn(_:)), #selector(zoomOut(_:)), #selector(zoomReset(_:)):
             return b.hasTab
         case #selector(findNextMatch(_:)), #selector(findPreviousMatch(_:)): return b.hasTab
+        case #selector(showSettings(_:)), #selector(showDownloads(_:)): return true
         case #selector(reopenClosedTab(_:)): return b.hasClosedTabs
         case #selector(openHistoryItem(_:)): return b.hasTab
         default: return true
