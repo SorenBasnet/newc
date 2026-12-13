@@ -1,0 +1,56 @@
+// Public bridge header: plain Objective-C, no C++ or CEF types (Swift imports it).
+// Contract: docs/architecture.md, "Tabs" and "Callbacks".
+#import <AppKit/AppKit.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class BRTab;
+
+/// All callbacks arrive on the main thread.
+@protocol BRTabDelegate <NSObject>
+@optional
+- (void)tab:(BRTab *)tab didChangeTitle:(NSString *)title;
+- (void)tab:(BRTab *)tab didChangeURL:(NSURL *)url NS_SWIFT_NAME(tab(_:didChangeURL:));
+- (void)tab:(BRTab *)tab didChangeLoadProgress:(double)progress;   // 0.0 - 1.0
+- (void)tab:(BRTab *)tab didChangeLoadingState:(BOOL)isLoading;     // canGoBack/canGoForward updated too
+/// The browser is fully destroyed. Swift may release the tab now.
+- (void)tabDidClose:(BRTab *)tab;
+@end
+
+@interface BRTab : NSObject
+
+/// Creates the host view. The browser itself is created once `view` is in a window;
+/// calls made before then are queued.
+- (instancetype)initWithURL:(NSURL *)url delegate:(nullable id<BRTabDelegate>)delegate NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+
+@property (nonatomic, weak, nullable) id<BRTabDelegate> delegate;
+
+/// Host view for the page. Swift adds it to its hierarchy and sizes it.
+@property (nonatomic, readonly) NSView *view;
+
+@property (nonatomic, readonly, copy) NSString *title;
+@property (nonatomic, readonly, copy, nullable) NSURL *url;
+@property (nonatomic, readonly) double loadProgress;
+@property (nonatomic, readonly) BOOL isLoading;
+@property (nonatomic, readonly) BOOL canGoBack;
+@property (nonatomic, readonly) BOOL canGoForward;
+
+- (void)navigateTo:(NSURL *)url;
+- (void)goBack;
+- (void)goForward;
+- (void)reload;
+- (void)stopLoading;
+
+/// Give keyboard focus to the page (e.g. after Enter in the address bar).
+- (void)focus;
+
+/// Begin closing. The tab is gone once the delegate receives tabDidClose:.
+/// Mandatory: the bridge keeps every tab alive until it is closed (quit waits for all tabs).
+/// If the page cancels the close (beforeunload "Stay"), the tab stays fully usable and
+/// close may be called again.
+- (void)close;
+
+@end
+
+NS_ASSUME_NONNULL_END

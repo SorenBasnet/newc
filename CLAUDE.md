@@ -19,14 +19,15 @@ docs/architecture.md    the bridge interface: the contract all code follows
 docs/research.md        background research (embed vs fork, rendering hooks)
 scripts/fetch_cef.sh    downloads CEF into third_party/cef (Phase 1)
 third_party/cef/        CEF binary distribution (git-ignored)
-bridge/                 Objective-C++ wrapper around CEF (only place CEF headers are used)
+bridge/                 Objective-C++ wrapper around CEF (only place CEF headers are used by the UI side)
+helper/                 C++ CEF helper-process main (native layer; may include CEF headers)
 app/                    Swift/AppKit UI
 tests/
 ```
 
 ## Rules
 - **Swift UI never calls CEF directly. It only uses the bridge interface in docs/architecture.md.**
-- Only `bridge/*.mm` includes CEF headers.
+- Only `bridge/*.mm` and `helper/*.cc` include CEF headers.
 - If you need a new capability, add it to docs/architecture.md first, then implement.
 - **Never commit third_party/cef or build output** (build/, DerivedData/).
 - No Chromium fork work. Rendering changes go through CEF hooks (see docs/research.md).
@@ -39,13 +40,16 @@ resolves the newest stable 7871 build from the official index; override with `CE
 - Build cefsimple (configure + ninja into `build/cef`; passes `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` for cmake 4.x): `scripts/build_cefsimple.sh`
   - equivalent: `cmake -G Ninja -DPROJECT_ARCH=arm64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -S third_party/cef/current -B build/cef && ninja -C build/cef cefsimple`
 - Run cefsimple: `open build/cef/tests/cefsimple/Release/cefsimple.app`
-- Build app: TODO
-- Run app: TODO
+- Build app: `scripts/build_app.sh` (CMake+Ninja, out of tree in build/app)
+- Run app: `scripts/run_app.sh` (runs `build/app/Release/newc.app/Contents/MacOS/newc`; or `open build/app/Release/newc.app`)
 - Clean: `rm -rf build/`
 
 ## Workflow
-One task = one branch (`feature/<name>`) → `@programmer` implements → `@reviewer` reviews
+One task = one branch (`feature/<name>`) → a coder implements → `@reviewer` reviews
 the diff → you build and click through the app → main session commits and merges.
+Coders: `@systems-dev` for bridge/, CMake and native code; `@frontend-dev` for app/ Swift UI;
+`@programmer` for small mixed tasks. `@cef-expert` answers CEF questions (read-only).
+Independent tasks may run in parallel when they touch disjoint files.
 
 ## Known gotchas
 - CEF/Xcode mismatch: if a build fails on SDK errors, switch CEF branch rather than hacking Xcode.
