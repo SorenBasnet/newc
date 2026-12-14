@@ -8,9 +8,9 @@ private final class PermissionTable: NSTableView {
     }
 }
 
-/// Single-instance Settings window: General, Privacy, Site Permissions.
+/// Single-instance Settings window: General, Privacy, Site Permissions, AI.
 final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
-                                      NSTableViewDataSource, NSTableViewDelegate {
+                                      NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     static let shared = SettingsWindowController()
 
     private let prefs = Preferences.shared
@@ -23,24 +23,26 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
     private let table = PermissionTable()
     private var records: [PermissionRecord] = []
     private var removeButton: NSButton!
+    private let aiPane = AISettingsPane()
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .short; return f
     }()
 
     private init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 360),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 580),
                               styleMask: [.titled, .closable, .miniaturizable],
                               backing: .buffered, defer: false)
         window.title = "Settings"
         window.isReleasedWhenClosed = false
         super.init(window: window)
+        window.delegate = self
         window.setFrameAutosaveName("newc.settingsWindow")
 
         let tabs = NSTabView()
         tabs.translatesAutoresizingMaskIntoConstraints = false
         for (title, view) in [("General", buildGeneral()), ("Privacy", buildPrivacy()),
-                              ("Site Permissions", buildPermissions())] {
+                              ("Site Permissions", buildPermissions()), ("AI", aiPane)] {
             let item = NSTabViewItem(identifier: title)
             item.label = title
             item.view = view
@@ -55,7 +57,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
             tabs.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
         ])
         window.contentView = content
-        window.contentMinSize = NSSize(width: 520, height: 340)
+        window.contentMinSize = NSSize(width: 720, height: 540)
 
         NotificationCenter.default.addObserver(self, selector: #selector(permissionsChanged),
                                                name: Notification.Name("PermissionStoreDidChange"), object: nil)
@@ -66,6 +68,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    func windowWillClose(_ notification: Notification) { aiPane.windowWillClose() }
 
     func show() {
         if window?.isVisible == false { window?.center() }

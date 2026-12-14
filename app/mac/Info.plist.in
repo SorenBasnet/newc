@@ -35,6 +35,11 @@
 	<string>A website you visit wants to know your location.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>A website you visit wants to know your location.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSPrincipalClass</key>
 	<string>BRApplication</string>
 	<key>NSHighResolutionCapable</key>

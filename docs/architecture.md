@@ -165,6 +165,94 @@ No bridge API is needed. Recently closed tabs (Cmd-Shift-T) are also Swift-only.
   view. A beforeunload "Stay" leaves the tab open. Closing the last tab closes the window.
 - **Quit / window close button:** unchanged; `NSApp.terminate` → `requestQuit` closes every tab.
 
+### AI model connection (Swift only; no bridge, no CEF)
+
+Groundwork for the future Simplified View (see ../agents-lab/reports/ai-simplified-view.md).
+This layer **only connects** a user-chosen model. Nothing here reads, sends or processes page
+content. The only calls it makes are the ones the user starts in Settings → AI ("Test connection",
+"Send test message").
+
+Files (`app/AI/`). Everything except the UI and OAuth sign-in file is Foundation-only (no AppKit,
+no CEF), so it can be compiled into a standalone test harness:
+- `AIProvider.swift`:
+  - `AIProviderKind` (`anthropic`, `openAICompatible`)
+  - `AIAuthMethod` (`none`, `apiKey`, `oauth(OAuthConfig)`)
+  - `AIProviderConfig` (id `UUID`, name, kind, baseURL, model, auth, `isCustom` (shows the auth-method popup); `Codable`, **holds no secrets**)
+  - `OAuthConfig` (authorize/token URL strings, client ID, scopes, callback scheme; `redirectURI` computed)
+  - `AIProviderPreset` (Ollama, LM Studio, Anthropic, OpenAI, OpenRouter, Ollama Cloud, Custom
+    OpenAI-compatible)
+  - `JSONValue` (a Codable JSON enum used for schemas and bodies)
+- `AIClient.swift`:
+  - `protocol AIClient { func listModels() async throws -> [String]; func complete(_ r: AICompletionRequest) async throws -> AICompletion }`
+  - `AICompletionRequest` (system, userText, optional `jsonSchema: JSONValue`, maxTokens, optional effort)
+  - `AICompletion` (text, model, stopReason, input/output tokens)
+  - `AIError`, with a user-facing message that never contains secrets
+  - `AIEndpointPolicy`
+  - the shared hardened `URLSession`
+- `AnthropicClient.swift`:
+  - `POST {base}/v1/messages` with headers `x-api-key` (or `Authorization: Bearer` for OAuth) and
+    `anthropic-version: 2026-10-21`
+  - structured output via `output_config.format` = `{type: json_schema, schema}`
+  - no `temperature`, `top_p` or `top_k` (rejected on 2026-10-21)
+  - for the models that support it (claude-fable-5-2, claude-fable-5-1, claude-opus-5-5,
+    claude-opus-5, claude-sonnet-5-5), send header `anthropic-beta: server-side-fallback-2026-07-01`
+    and body `fallbacks: "default"`
+  - `stop_reason` `refusal` → `AIError.refused`; `max_tokens` → `AIError.truncated`
+  - `GET {base}/v1/models` → `data[].id`
+- `OpenAICompatibleClient.swift`:
+  - `POST {base}/chat/completions` with `Authorization: Bearer` when a key exists
+  - structured output via `response_format` = `{type: json_schema, json_schema: {name, schema, strict: true}}`
+  - sends `max_completion_tokens` to api.openai.com and `max_tokens` elsewhere
+  - `finish_reason` `length` → truncated; `content_filter` → refused; a non-empty `message.refusal` → refused
+  - `GET {base}/models` → `data[].id`
+- `AICredentialStore.swift`:
+  - macOS **file-based login keychain** (generic password, service `com.sorenbasnet.newc.ai`). The
+    app is ad-hoc signed, so the data-protection keychain is not available. Access is tied to the app's
+    code signature through the item's ACL, so a rebuilt app can trigger a "newc wants to access the
+    keychain" prompt. `kSecAttrAccessible` is not enforced there and is not set.
+  - an API key and an OAuth token set (access, refresh, expiry) use **separate accounts**:
+    `<provider uuid>.apikey` and `<provider uuid>.oauth`. Only the kind matching the provider's auth
+    method is read. Changing the auth method, or removing the provider, deletes both (and any old bare
+    `<uuid>` item).
+  - the **only** place secrets exist
+- `AIProviderStore.swift`:
+  - provider list and active provider id in `~/Library/Application Support/newc/ai-providers.json`
+    (file mode 0600, no secrets)
+  - deleting a provider also deletes its Keychain items
+  - posts `.aiProvidersDidChange`
+- `AIService.swift`: `AIService.shared`
+  - `activeProvider`
+  - `client(for:)`, which builds the right client with its credential
+  - `testConnection(_:)`, which lists models and reports whether the configured model is among them
+  - `sendTestMessage(_:)`
+  - `validAccessToken(for:config:)`, which refreshes an OAuth token that expires within 60 s
+  - on HTTP 401 with OAuth (and a refresh token saved): refresh once and retry once; a second 401 is reported
+  - also here (Foundation-only so tests can reach them): `PKCE` and `OAuthTokenEndpoint` (code exchange, refresh)
+- `OAuthSignIn.swift` (AppKit + AuthenticationServices):
+  - generic OAuth 2.0 authorization code + PKCE (S256) with `ASWebAuthenticationSession`
+    (ephemeral session, `state` checked)
+  - token exchange and refresh at the token URL; the token set is stored by `AICredentialStore`
+  - **no built-in preset uses it**. Claude.ai subscription logins are not allowed in third-party
+    apps (Anthropic's terms). "Sign in with ChatGPT" needs OpenAI's partner approval and client ID.
+    It is available to a Custom provider whose OAuth details the user enters.
+- `AISettingsPane.swift`: the "AI" tab in Settings
+  - provider list, Add from preset, Remove
+  - fields: name, endpoint, model (combo box filled by "Fetch models"), the auth method's fields,
+    and "Use for newc" (the active provider)
+  - changing the endpoint host (or OAuth token URL host) while a credential is saved asks to remove the credential first
+  - a saved key is shown only as "Saved in Keychain" and never displayed again
+
+Security rules (enforced in code by `AIEndpointPolicy` and the session):
+- Base URLs may not contain a user name, password, query or fragment. Requests go only to `https` URLs, or to plain `http` on loopback (`localhost`, `127.0.0.1`,
+  `::1`). Anything else is refused with `AIError.insecureEndpoint` before a connection is made.
+  Info.plist sets `NSAppTransportSecurity` → `NSAllowsLocalNetworking`.
+- Ephemeral `URLSession`: no cookies, no URL cache, no credential storage.
+  **Redirects are refused**, so a key is never forwarded to another host.
+- Secrets never go to disk outside the Keychain, never to UserDefaults, and never to logs.
+  Server error text shown to the user is cut to 300 characters, and any key occurring in it is
+  replaced by `[redacted]`.
+- Nothing in newc calls the model automatically.
+
 ## Rules for implementers
 
 - CEF objects (`CefRefPtr<...>`) live only inside `.mm` files in `bridge/` and `helper/`.

@@ -1,0 +1,300 @@
+import Foundation
+
+// Test harness for the Foundation-only app/AI files. Usage: harness <mock-port> <request-log> <live 0|1>
+
+var failures = 0
+var checks = 0
+func check(_ cond: Bool, _ name: String, _ detail: @autoclosure () -> String = "") {
+    checks += 1
+    if cond { print("  ok   \(name)") } else { failures += 1; print("  FAIL \(name) \(detail())") }
+}
+func section(_ s: String) { print("== \(s)") }
+
+var logPath = ""
+func resetLog() { try? Data().write(to: URL(fileURLWithPath: logPath)) }
+func requests() -> [[String: Any]] {
+    guard let s = try? String(contentsOfFile: logPath, encoding: .utf8) else { return [] }
+    return s.split(separator: "\n").compactMap {
+        (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+    }
+}
+func lastRequest() -> (headers: [String: String], body: [String: Any]?, path: String)? {
+    guard let r = requests().last else { return nil }
+    return (r["headers"] as? [String: String] ?? [:], r["body"] as? [String: Any], r["path"] as? String ?? "")
+}
+
+func thrown(_ work: () async throws -> Void) async -> AIError? {
+    do { try await work(); return nil } catch let e as AIError { return e } catch { return .network("\(error)") }
+}
+
+let schema: JSONValue = .object([
+    "type": .string("object"),
+    "properties": .object(["answer": .object(["type": .string("string")])]),
+    "required": .array([.string("answer")]),
+    "additionalProperties": .bool(false),
+])
+
+@main
+struct Harness {
+    static func main() async {
+        let args = CommandLine.arguments
+        let port = args[1]
+        logPath = args[2]
+        let live = args[3] == "1"
+        let base = "http://127.0.0.1:\(port)"
+
+        // MARK: Anthropic request shape
+        section("Anthropic request shape")
+        resetLog()
+        let a1 = AnthropicClient(baseURL: base, model: "claude-opus-5-5", credential: .apiKey("sk-test-good"))
+        do {
+            let out = try await a1.complete(AICompletionRequest(system: "sys", userText: "hi", jsonSchema: schema,
+                                                                maxTokens: 50, effort: "low"))
+            check(out.text == "Hello world", "text blocks concatenated, thinking/fallback ignored", out.text)
+            check(out.inputTokens == 11 && out.outputTokens == 7, "usage tokens")
+        } catch { check(false, "anthropic complete", "\(error)") }
+        if let r = lastRequest() {
+            check(r.path == "/v1/messages", "path /v1/messages", r.path)
+            check(r.headers["x-api-key"] == "sk-test-good", "x-api-key header")
+            check(r.headers["anthropic-version"] == "2026-10-21", "anthropic-version header")
+            check(r.headers["anthropic-beta"] == "server-side-fallback-2026-07-01", "beta header for listed model")
+            check(r.headers["authorization"] == nil, "no Authorization with api key")
+            let b = r.body ?? [:]
+            check(b["fallbacks"] as? String == "default", "fallbacks default for listed model")
+            check(b["temperature"] == nil && b["top_p"] == nil && b["top_k"] == nil, "no sampling params")
+            check(b["system"] as? String == "sys" && b["max_tokens"] as? Int == 50, "system + max_tokens")
+            let oc = b["output_config"] as? [String: Any]
+            let fmt = oc?["format"] as? [String: Any]
+            check(fmt?["type"] as? String == "json_schema" && fmt?["schema"] != nil, "output_config.format json_schema")
+            check(oc?["effort"] as? String == "low", "output_config.effort")
+            let m = (b["messages"] as? [[String: Any]])?.first
+            check(m?["role"] as? String == "user" && m?["content"] as? String == "hi", "user message")
+        } else { check(false, "request recorded") }
+
+        resetLog()
+        let a2 = AnthropicClient(baseURL: base, model: "claude-haiku-9", credential: .bearer("tok-abc"))
+        _ = try? await a2.complete(AICompletionRequest(userText: "hi"))
+        if let r = lastRequest() {
+            check(r.headers["anthropic-beta"] == nil, "no beta header for unlisted model")
+            check(r.body?["fallbacks"] == nil, "no fallbacks for unlisted model")
+            check(r.body?["output_config"] == nil, "no output_config without schema/effort")
+            check(r.body?["system"] == nil, "system omitted when empty")
+            check(r.headers["authorization"] == "Bearer tok-abc" && r.headers["x-api-key"] == nil, "oauth uses Bearer")
+        } else { check(false, "request recorded (unlisted)") }
+        for m in ["claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"] {
+            check(AnthropicClient.fallbackModels.contains(m), "fallback list has \(m)")
+        }
+        resetLog()
+        let models = try? await a1.listModels()
+        check(models == ["mock-a", "mock-b"], "anthropic listModels", "\(String(describing: models))")
+        check(lastRequest()?.headers["x-api-key"] == "sk-test-good", "listModels sends x-api-key")
+
+        // MARK: Response handling
+        section("Response handling")
+        let refusal = AnthropicClient(baseURL: base + "/refusal", model: "m", credential: .apiKey("k"))
+        check(await thrown { _ = try await refusal.complete(AICompletionRequest(userText: "x")) } == .refused, "refusal -> .refused")
+        let trunc = AnthropicClient(baseURL: base + "/maxtokens", model: "m", credential: .apiKey("k"))
+        check(await thrown { _ = try await trunc.complete(AICompletionRequest(userText: "x")) } == .truncated, "max_tokens -> .truncated")
+        let secret = "sk-bad-SECRETVALUE123"
+        let bad = AnthropicClient(baseURL: base, model: "m", credential: .apiKey(secret))
+        let err = await thrown { _ = try await bad.complete(AICompletionRequest(userText: "x")) }
+        if case .http(let status, let message)? = err {
+            check(status == 401, "401 -> .http(401)")
+            check(!message.contains(secret) && message.contains("[redacted]"), "message redacted", message)
+            check(!(err?.userMessage ?? "").contains(secret), "key not in userMessage")
+            check((err?.userMessage ?? "").contains("rejected"), "401 friendly text", err?.userMessage ?? "")
+        } else { check(false, "401 -> .http", "\(String(describing: err))") }
+        check(AIError.redact(String(repeating: "a", count: 1000), secrets: []).count <= 301, "redact cuts to 300")
+        let plain = OpenAICompatibleClient(baseURL: base + "/plainerr", model: "m", credential: .none)
+        let perr = await thrown { _ = try await plain.listModels() }
+        if case .http(500, let m)? = perr { check(m == "boom plain text", "plain-text error body") } else { check(false, "plain error", "\(String(describing: perr))") }
+        let olen = OpenAICompatibleClient(baseURL: base + "/oalength", model: "m", credential: .none)
+        check(await thrown { _ = try await olen.complete(AICompletionRequest(userText: "x")) } == .truncated, "finish_reason length -> .truncated")
+
+        // MARK: OpenAI-compatible request shape
+        section("OpenAI-compatible request shape")
+        resetLog()
+        let o1 = OpenAICompatibleClient(baseURL: base + "/oa", model: "mock-a", credential: .apiKey("sk-oa-key"))
+        do {
+            let out = try await o1.complete(AICompletionRequest(system: "sys", userText: "hi", jsonSchema: schema, maxTokens: 33))
+            check(out.text == "{\"answer\":\"hi\"}", "content string")
+            check(out.inputTokens == 5 && out.outputTokens == 3, "usage tokens")
+        } catch { check(false, "openai complete", "\(error)") }
+        if let r = lastRequest() {
+            check(r.path == "/oa/chat/completions", "path", r.path)
+            check(r.headers["authorization"] == "Bearer sk-oa-key", "Bearer header with key")
+            let b = r.body ?? [:]
+            check(b["max_tokens"] as? Int == 33 && b["max_completion_tokens"] == nil, "max_tokens for non-OpenAI host")
+            let rf = b["response_format"] as? [String: Any]
+            let js = rf?["json_schema"] as? [String: Any]
+            check(rf?["type"] as? String == "json_schema" && js?["name"] as? String == "newc_output"
+                  && js?["strict"] as? Bool == true && js?["schema"] != nil, "response_format json_schema")
+            let msgs = b["messages"] as? [[String: Any]]
+            check(msgs?.count == 2 && msgs?[0]["role"] as? String == "system", "system + user messages")
+        } else { check(false, "request recorded (openai)") }
+        resetLog()
+        let o2 = OpenAICompatibleClient(baseURL: base + "/oa", model: "mock-a", credential: .none)
+        _ = try? await o2.complete(AICompletionRequest(userText: "hi"))
+        if let r = lastRequest() {
+            check(r.headers["authorization"] == nil, "no Authorization without a key")
+            check(r.body?["response_format"] == nil, "no response_format without schema")
+            check((r.body?["messages"] as? [[String: Any]])?.count == 1, "no system message when empty")
+        } else { check(false, "request recorded (no key)") }
+        let ob = o2.buildBody(AICompletionRequest(userText: "x", maxTokens: 9), host: "api.openai.com")
+        check(ob["max_completion_tokens"] as? Int == 9 && ob["max_tokens"] == nil, "max_completion_tokens for api.openai.com")
+        check((try? await o2.listModels()) == ["mock-a", "mock-b"], "openai listModels")
+
+        // MARK: Endpoint policy
+        section("Endpoint policy")
+        resetLog()
+        let ex = OpenAICompatibleClient(baseURL: "http://example.com/v1", model: "m", credential: .apiKey("k"))
+        check(await thrown { _ = try await ex.listModels() } == .insecureEndpoint, "http://example.com refused (listModels)")
+        check(await thrown { _ = try await ex.complete(AICompletionRequest(userText: "x")) } == .insecureEndpoint, "http://example.com refused (complete)")
+        check(requests().isEmpty, "no request reached the server")
+        check((try? AIEndpointPolicy.parse("http://localhost:11434/v1")) != nil, "http://localhost allowed")
+        check((try? AIEndpointPolicy.parse("http://[::1]:8080")) != nil, "http://[::1] allowed")
+        check((try? AIEndpointPolicy.parse("https://example.com")) != nil, "https any host allowed")
+        check((try? AIEndpointPolicy.parse("ftp://localhost")) == nil, "ftp refused")
+        check((try? AIEndpointPolicy.parse("http://localhost.evil.com")) == nil, "lookalike host refused")
+        let lh = OpenAICompatibleClient(baseURL: "http://localhost:\(port)/oa", model: "m", credential: .none)
+        check((try? await lh.listModels()) == ["mock-a", "mock-b"], "http://localhost request works")
+        resetLog()
+        let redir = OpenAICompatibleClient(baseURL: base + "/redirect", model: "m", credential: .apiKey("sk-redir"))
+        let rerr = await thrown { _ = try await redir.listModels() }
+        if case .http(302, _)? = rerr { check(true, "redirect refused (302 surfaced)") } else { check(false, "redirect refused", "\(String(describing: rerr))") }
+        check(requests().count == 1, "redirect not followed", "\(requests().count) requests")
+        let tokCfg = OAuthConfig(authorizeURL: "https://x.example/auth", tokenURL: "http://localhost:1/token",
+                                 clientID: "c", scopes: [], callbackScheme: "newc-oauth")
+        check(await thrown { _ = try await OAuthTokenEndpoint.exchange(config: tokCfg, code: "c", verifier: "v") } == .insecureEndpoint,
+              "OAuth token URL must be https")
+        check(tokCfg.redirectURI == "newc-oauth:/oauth/callback", "redirectURI")
+        check(PKCE.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+              "PKCE S256 RFC 7636 vector")
+        let ver = PKCE.makeVerifier()
+        check(ver.count == 43 && !ver.contains("=") && !ver.contains("+") && !ver.contains("/"), "verifier base64url, 43 chars")
+
+        check((try? AIEndpointPolicy.parse("https://x.example/v1?key=1")) == nil, "base URL with query refused")
+        check((try? AIEndpointPolicy.parse("https://x.example/v1#frag")) == nil, "base URL with fragment refused")
+        check((try? AIEndpointPolicy.parse("https://user:pw@x.example/v1")) == nil, "base URL with userinfo refused")
+        check((try? AIEndpointPolicy.parse("https://user@x.example/v1")) == nil, "base URL with user name refused")
+        check((try? AIClientSupport.endpoint("https://x.example/v1/", "chat/completions"))?.absoluteString == "https://x.example/v1/chat/completions", "endpoint: trailing slash")
+        check((try? AIClientSupport.endpoint("https://x.example/v1", "v1/models", query: [URLQueryItem(name: "limit", value: "5")]))?.absoluteString == "https://x.example/v1/models?limit=5", "endpoint: doubled v1 + query")
+        check((try? AIClientSupport.endpoint("https://api.anthropic.com", "v1/messages"))?.absoluteString == "https://api.anthropic.com/v1/messages", "endpoint: bare host")
+        let oref = OpenAICompatibleClient(baseURL: base + "/oarefusal", model: "m", credential: .none)
+        check(await thrown { _ = try await oref.complete(AICompletionRequest(userText: "x")) } == .refused, "message.refusal -> .refused")
+
+        // MARK: Keychain
+        section("Keychain")
+        let cred = AICredentialStore(service: "com.sorenbasnet.newc.ai.tests")
+        let acct = UUID()
+        defer { cred.deleteAll(for: acct) }
+        do {
+            check(try cred.apiKey(for: acct) == nil && !cred.hasAPIKey(acct), "empty before save")
+            try cred.saveAPIKey("sk-roundtrip-1", for: acct)
+            check(try cred.apiKey(for: acct) == "sk-roundtrip-1" && cred.hasAPIKey(acct), "save + load")
+            try cred.saveAPIKey("sk-roundtrip-2", for: acct)
+            check(try cred.apiKey(for: acct) == "sk-roundtrip-2", "update")
+            check(try cred.tokens(for: acct) == nil && !cred.hasTokens(acct), "api key is not visible as a token set")
+            let t = OAuthTokens(accessToken: "a", refreshToken: "r", expiresAt: Date(timeIntervalSince1970: 1000))
+            try cred.saveTokens(t, for: acct)
+            check(try cred.tokens(for: acct) == t, "token set round trip")
+            check(try cred.apiKey(for: acct) == "sk-roundtrip-2", "token save leaves the api key alone")
+            cred.deleteTokens(for: acct)
+            check(!cred.hasTokens(acct) && cred.hasAPIKey(acct), "deleteTokens leaves the api key")
+            try cred.save(Data("legacy".utf8), account: acct.uuidString)
+            try cred.saveTokens(t, for: acct)
+            cred.deleteAll(for: acct)
+            check(!cred.hasAPIKey(acct) && !cred.hasTokens(acct) && !cred.has(account: acct.uuidString), "deleteAll removes both and the legacy item")
+        } catch { check(false, "keychain", "\(error)") }
+
+        // MARK: Provider store
+        section("Provider store")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("newc-ai-test-\(UUID().uuidString)")
+        let store = AIProviderStore(directory: dir, credentials: cred)
+        var p = AIProviderPreset.anthropic.makeConfig()
+        p.model = "claude-opus-5-5"
+        store.add(p)
+        store.add(AIProviderPreset.ollama.makeConfig())
+        store.setActive(p.id)
+        try? cred.saveAPIKey("sk-must-not-be-in-json", for: p.id)
+        try? cred.saveTokens(OAuthTokens(accessToken: "t", refreshToken: nil, expiresAt: nil), for: p.id)
+        let file = dir.appendingPathComponent("ai-providers.json")
+        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
+        check((attrs?[.posixPermissions] as? NSNumber)?.intValue == 0o600, "file mode 0600")
+        let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        check(!text.contains("sk-must-not-be-in-json") && !text.lowercased().contains("secret"), "no secret in JSON")
+        let store2 = AIProviderStore(directory: dir, credentials: cred)
+        check(store2.providers.count == 2 && store2.activeID == p.id && store2.providers[0] == p, "reload from disk")
+        store2.remove(id: p.id)
+        check(store2.activeID == nil && store2.providers.count == 1 && !cred.hasAPIKey(p.id) && !cred.hasTokens(p.id), "remove clears active + both keychain items")
+        try? "{not json".write(to: file, atomically: true, encoding: .utf8)
+        let store3 = AIProviderStore(directory: dir, credentials: cred)
+        check(store3.providers.isEmpty && FileManager.default.fileExists(atPath: dir.appendingPathComponent("ai-providers.corrupt.json").path),
+              "corrupt file moved aside")
+        let custom = AIProviderConfig(name: "c", kind: .openAICompatible, baseURL: "https://x.example/v1",
+                                      auth: .oauth(OAuthConfig(authorizeURL: "https://a", tokenURL: "https://t", clientID: "id",
+                                                               scopes: ["s1", "s2"], callbackScheme: "newc-oauth")))
+        let rt = try? JSONDecoder().decode(AIProviderConfig.self, from: JSONEncoder().encode(custom))
+        check(rt == custom, "oauth config Codable round trip")
+
+        // MARK: Service
+        section("Service")
+        var sp = AIProviderConfig(name: "mock", kind: .openAICompatible, baseURL: base + "/oa", model: "mock-a", auth: .none)
+        let svc = AIService(store: store3, credentials: cred)
+        if let r = try? await svc.testConnection(sp) {
+            check(r.modelCount == 2 && r.modelFound, "testConnection finds model", r.summary)
+        } else { check(false, "testConnection") }
+        sp.model = "nope"
+        if let r = try? await svc.testConnection(sp) {
+            check(!r.modelFound && r.summary.contains("Model not found on server"), "warns when model missing", r.summary)
+        } else { check(false, "testConnection (missing model)") }
+        var ap = AIProviderPreset.anthropic.makeConfig()
+        ap.baseURL = base
+        check(await thrown { _ = try await svc.testConnection(ap) } == .missingCredential, "missing key -> .missingCredential")
+        sp.model = "mock-a"
+        if let r = try? await svc.sendTestMessage(sp) { check(r.text.hasPrefix("{"), "sendTestMessage text", r.summary) } else { check(false, "sendTestMessage") }
+        resetLog()
+        try? cred.saveAPIKey("sk-svc", for: ap.id)
+        _ = try? await svc.sendTestMessage(ap)
+        if let r = lastRequest() {
+            check(r.body?["max_tokens"] as? Int == 1024 && (r.body?["output_config"] as? [String: Any])?["effort"] as? String == "low",
+                  "anthropic test message: 1024 tokens, effort low")
+            check((r.body?["system"] as? String) == "You are a connection test.", "test message system prompt")
+        } else { check(false, "anthropic test message sent") }
+
+        section("Credential kinds are not mixed")
+        let mixed = AIProviderConfig(name: "m", kind: .openAICompatible, baseURL: base + "/oa", model: "mock-a", auth: .apiKey, isCustom: true)
+        try? cred.saveTokens(OAuthTokens(accessToken: "tok", refreshToken: "ref", expiresAt: nil), for: mixed.id)
+        resetLog()
+        check(await thrown { _ = try await svc.listModels(mixed) } == .missingCredential, "token set is not used as an API key")
+        check(requests().isEmpty, "no request sent with the wrong credential kind")
+        var mixedOAuth = mixed
+        mixedOAuth.auth = .oauth(OAuthConfig(authorizeURL: "https://a", tokenURL: "https://t", clientID: "c"))
+        cred.deleteTokens(for: mixed.id)
+        try? cred.saveAPIKey("sk-only-key", for: mixed.id)
+        check(await thrown { _ = try await svc.listModels(mixedOAuth) } == .missingCredential, "api key is not used as an OAuth token")
+
+        // MARK: Live (optional)
+        section("Live Ollama")
+        if live {
+            let c = OpenAICompatibleClient(baseURL: "http://localhost:11434/v1", model: "llama3.2:3b", credential: .none)
+            do {
+                let ms = try await c.listModels()
+                check(ms.contains("llama3.2:3b"), "live listModels", "\(ms)")
+                let out = try await c.complete(AICompletionRequest(userText: "Say hi in one word.", maxTokens: 32))
+                check(!out.text.isEmpty, "live completion", out.text)
+                let js = try await c.complete(AICompletionRequest(system: "Answer as JSON.", userText: "What is 2+2? Put the answer in the answer field.",
+                                                                  jsonSchema: schema, maxTokens: 100))
+                let obj = (try? JSONSerialization.jsonObject(with: Data(js.text.utf8))) as? [String: Any]
+                check(obj?["answer"] is String, "live json-schema completion parses", js.text)
+            } catch { check(false, "live ollama", "\(error)") }
+        } else { print("  skip Ollama not running") }
+
+        // exit() below skips defers, so clean up the Keychain explicitly.
+        cred.deleteAll(for: ap.id)
+        cred.deleteAll(for: mixed.id)
+        try? FileManager.default.removeItem(at: dir)
+        print("\n\(checks - failures)/\(checks) checks passed")
+        exit(failures == 0 ? 0 : 1)
+    }
+}
