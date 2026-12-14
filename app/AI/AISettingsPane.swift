@@ -77,6 +77,29 @@ final class AISettingsPane: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     func refresh() { reload(selecting: selectedID ?? store.providers.first?.id) }
 
+    /// For the toolbar AI menu: save typed edits before it changes the store.
+    /// Returns false while the "server changed" question is open, or when a typed edit was
+    /// rejected (a store change would reload the fields and silently discard it).
+    func commitPendingEdits() -> Bool {
+        commitEdits()
+        let ok = !hostPromptActive && endpointError.stringValue.isEmpty && oauthError.stringValue.isEmpty
+        if !ok && !hostPromptActive {
+            setStatus("Fix or undo the change above first, then choose again from the ✨ menu.")
+        }
+        return ok
+    }
+
+    /// Selects a provider from outside (the toolbar AI menu), saving edits to the current one first.
+    func select(_ id: UUID) {
+        guard id != selectedID, store.provider(id: id) != nil, commitPendingEdits() else { return }
+        selectedID = id
+        reload(selecting: id)
+        setStatus("")
+        endpointError.stringValue = ""
+        oauthError.stringValue = ""
+        keyField.stringValue = ""
+    }
+
     // MARK: Build
 
     private func label(_ s: String) -> NSTextField {
@@ -464,8 +487,15 @@ final class AISettingsPane: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let i = sender.indexOfSelectedItem - 1
         sender.selectItem(at: 0)
         guard i >= 0, i < AIProviderPreset.allCases.count else { return }
-        commitEdits()
-        let p = AIProviderPreset.allCases[i].makeConfig()
+        add(AIProviderPreset.allCases[i])
+    }
+
+    /// Adds a provider from a preset and selects it (Add… popup and the toolbar AI menu).
+    func add(_ preset: AIProviderPreset) {
+        commitEdits()   // a rejected edit is dropped, as with any switch to another provider
+        guard !hostPromptActive else { return }
+        let p = preset.makeConfig()
+        keyField.stringValue = ""
         selectedID = p.id
         store.add(p)
         setStatus("")

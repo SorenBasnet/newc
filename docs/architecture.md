@@ -241,6 +241,20 @@ no CEF), so it can be compiled into a standalone test harness:
     and "Use for newc" (the active provider)
   - changing the endpoint host (or OAuth token URL host) while a credential is saved asks to remove the credential first
   - a saved key is shown only as "Saved in Keychain" and never displayed again
+- `AIModelMenuButton.swift`: toolbar button at the right end of the address bar. Shows the active
+  model's name (only a dimmed sparkles icon when AI is off or nothing is connected, no nagging).
+  Its menu, rebuilt on each click from `AIProviderStore` (no secrets, no network):
+  - each connected provider ("model — name", checkmark on the active one); choosing it calls
+    `setActive` (the model is re-checked after the commit below). A provider with no model
+    chosen opens Settings → AI on it instead
+  - "Off (no AI)": `setActive(nil)`
+  - "Connect a model" ▸ presets: opens Settings → AI with a new provider from that preset
+  - "AI Settings…"
+  - Before changing the store it calls `SettingsWindowController.commitPendingAIEdits()`, so
+    half-typed edits in an open Settings → AI are saved first. Nothing changes while the
+    "server changed" question is open or a typed edit was rejected; Settings comes forward
+    instead. `SettingsWindowController.showAI(selecting:keepPlaceIfOpen:)` / `showAI(adding:)`
+    open the AI tab ("AI Settings…" keeps the current selection if the tab is already showing).
 
 Security rules (enforced in code by `AIEndpointPolicy` and the session):
 - Base URLs may not contain a user name, password, query or fragment. Requests go only to `https` URLs, or to plain `http` on loopback (`localhost`, `127.0.0.1`,

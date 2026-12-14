@@ -11,7 +11,14 @@ private final class PermissionTable: NSTableView {
 /// Single-instance Settings window: General, Privacy, Site Permissions, AI.
 final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
                                       NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
-    static let shared = SettingsWindowController()
+    static let shared: SettingsWindowController = {
+        let c = SettingsWindowController()
+        created = c
+        return c
+    }()
+    /// Set once `shared` exists (it then lives for the app's lifetime), so callers can reach it
+    /// without creating the window.
+    private static var created: SettingsWindowController?
 
     private let prefs = Preferences.shared
     private let homepageField = NSTextField()
@@ -24,6 +31,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
     private var records: [PermissionRecord] = []
     private var removeButton: NSButton!
     private let aiPane = AISettingsPane()
+    private let tabs = NSTabView()
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .short; return f
@@ -39,7 +47,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
         window.delegate = self
         window.setFrameAutosaveName("newc.settingsWindow")
 
-        let tabs = NSTabView()
         tabs.translatesAutoresizingMaskIntoConstraints = false
         for (title, view) in [("General", buildGeneral()), ("Privacy", buildPrivacy()),
                               ("Site Permissions", buildPermissions()), ("AI", aiPane)] {
@@ -70,6 +77,27 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
     required init?(coder: NSCoder) { fatalError("not used") }
 
     func windowWillClose(_ notification: Notification) { aiPane.windowWillClose() }
+
+    /// Saves half-typed edits in Settings → AI (if that window was ever created) before something
+    /// else changes the provider list. False while the pane is asking about a server change.
+    static func commitPendingAIEdits() -> Bool { created?.aiPane.commitPendingEdits() ?? true }
+
+    /// Opens Settings on the AI tab, selecting `id` (or keeping the current selection when nil).
+    /// With `keepPlaceIfOpen`, an AI tab that is already showing keeps its selection.
+    func showAI(selecting id: UUID?, keepPlaceIfOpen: Bool = false) {
+        let showingAI = window?.isVisible == true && tabs.selectedTabViewItem?.identifier as? String == "AI"
+        show()
+        if keepPlaceIfOpen && showingAI { return }
+        tabs.selectTabViewItem(withIdentifier: "AI")
+        if let id { aiPane.select(id) }
+    }
+
+    /// Opens Settings on the AI tab with a new provider from `preset`, ready to set up.
+    func showAI(adding preset: AIProviderPreset) {
+        show()
+        tabs.selectTabViewItem(withIdentifier: "AI")
+        aiPane.add(preset)
+    }
 
     func show() {
         if window?.isVisible == false { window?.center() }

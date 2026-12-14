@@ -18,6 +18,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     private var restoreItem: TabItem?
     private var homeURL: URL { Preferences.shared.homepage }
     private let downloadsButton = DownloadsButton()
+    private let aiButton = AIModelMenuButton(frame: .zero)
     private var downloadsPopover: NSPopover?
     private var permissionPopover: NSPopover?
     private var shownPermissionId: UInt64?
@@ -100,7 +101,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         downloadsButton.widthAnchor.constraint(equalToConstant: 28).isActive = true
         downloadsButton.heightAnchor.constraint(equalToConstant: 28).isActive = true
 
-        let bar = NSStackView(views: [backButton, forwardButton, reloadButton, addressField, zoomBadge, downloadsButton])
+        let bar = NSStackView(views: [backButton, forwardButton, reloadButton, addressField, zoomBadge, downloadsButton, aiButton])
         bar.orientation = .horizontal
         bar.spacing = 6
         bar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
