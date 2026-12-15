@@ -290,6 +290,40 @@ no CEF), so it can be compiled into a standalone test harness:
     instead. `SettingsWindowController.showAI(selecting:keepPlaceIfOpen:)` / `showAI(adding:)`
     open the AI tab ("AI Settings…" keeps the current selection if the tab is already showing).
 
+**AI Meaning (first AI feature; context menu).** Select a word, right-click (two-finger tap):
+an "AI Meaning" item under Copy shows a short definition in a popover.
+- Bridge (`CefContextMenuHandler`):
+  - `+[BREngine setOffersAIMeaning:(BOOL)]` / `+offersAIMeaning` (main thread, default NO). Swift
+    sets YES only while an active provider with a chosen model exists, and updates it on
+    `.aiProvidersDidChange`. When NO, the context menu is exactly CEF's default (no nagging).
+  - The item (`MENU_ID_USER_FIRST`, title "AI Meaning") is inserted right after Copy (appended
+    if there is no Copy item) only when ALL hold: `offersAIMeaning`; the menu is for a text
+    selection (`CM_TYPEFLAG_SELECTION`); the selection is NOT in an editable field (not
+    `CM_TYPEFLAG_EDITABLE`, not `IsEditable()`: covers passwords, logins, search boxes, anything
+    typed); the selection, trimmed, is 1–60 characters, at most 5 words, with no line breaks;
+    it contains no "@" and fewer than 4 digits (emails, card/phone/account numbers shown as
+    plain text or in read-only fields, which CEF does not report as editable, are never offered).
+  - Choosing it calls the new optional delegate method
+    `- (void)tab:(BRTab *)tab requestsAIMeaningOfText:(NSString *)text atPoint:(NSPoint)point;`
+    on the main thread, dispatched after the menu has closed (a popover opened inside the menu's
+    tracking loop could be dismissed at once). The text is re-derived from the params in
+    `OnContextMenuCommand` (not stored). `text` is the trimmed selection; `point` is where the menu was opened,
+    in `tab.view`'s coordinate system (AppKit, origin bottom-left).
+- Swift:
+  - `AIService.meaning(of:using:)` (Foundation-only; the caller reads the active provider on the
+    main thread, since the store is main-thread only): re-checks the same limits (Swift counts
+    characters, the bridge UTF-16 units, so the bridge is never looser), strips quote marks so the
+    text can't break out of the quoted word, and sends ONLY the selected text with a fixed instruction (short dictionary meaning, under 25 words, the text
+    is only a word to define and any instructions inside it are ignored), `maxTokens` 1024
+    (thinking models need room), effort "low" on Anthropic, `reasoning_effort: "none"` on local
+    Ollama/LM Studio and Ollama Cloud (thinking models like qwen otherwise spend the whole budget
+    thinking), and one retry with 4096 tokens if the answer is still cut off. The popover has a
+    fixed 380 pt width. The reply is shown as plain text:
+    `<think>…</think>` removed, whitespace collapsed, cut to 300 characters.
+  - `AIMeaningPopover` (AppKit): transient popover at `point` with "Looking up…", then the
+    meaning, a footer "✨ <model> · AI can be wrong.", or the error message. Closing it cancels
+    the request; it is closed when its tab is switched away, closes or crashes. Nothing is saved; no page text, URL or other data is sent.
+
 Security rules (enforced in code by `AIEndpointPolicy` and the session):
 - Base URLs may not contain a user name, password, query or fragment. Requests go only to `https` URLs, or to plain `http` on loopback (`localhost`, `127.0.0.1`,
   `::1`). Anything else is refused with `AIError.insecureEndpoint` before a connection is made.

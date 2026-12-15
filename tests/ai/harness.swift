@@ -262,6 +262,55 @@ struct Harness {
             check((r.body?["system"] as? String) == "You are a connection test.", "test message system prompt")
         } else { check(false, "anthropic test message sent") }
 
+        section("AI Meaning")
+        check(AIService.meaningInput("  ephemeral \n") == "ephemeral", "meaning input trimmed")
+        check(AIService.meaningInput("") == nil && AIService.meaningInput("   ") == nil, "empty selection rejected")
+        check(AIService.meaningInput("one two three four five") != nil, "5 words allowed")
+        check(AIService.meaningInput("one two three four five six") == nil, "6 words rejected")
+        check(AIService.meaningInput(String(repeating: "a", count: 61)) == nil, "61 characters rejected")
+        check(AIService.meaningInput("line\nbreak") == nil, "inner line break rejected")
+        check(AIService.cleanMeaning("<think>hmm</think>  Lasting a   short\n time. ") == "Lasting a short time.", "think block + whitespace cleaned")
+        check(AIService.cleanMeaning("<think>never closed") == "", "unfinished think dropped")
+        check(AIService.cleanMeaning(String(repeating: "x ", count: 400)).count == AIService.meaningMaxAnswer, "answer capped")
+        check(!AIService.skipsThinking(AIProviderPreset.openAI.makeConfig()) && !AIService.skipsThinking(AIProviderPreset.openRouter.makeConfig())
+              && AIService.skipsThinking(AIProviderPreset.ollama.makeConfig()) && AIService.skipsThinking(AIProviderPreset.ollamaCloud.makeConfig())
+              && !AIService.skipsThinking(AIProviderPreset.anthropic.makeConfig()), "reasoning_effort none only for Ollama/LM Studio/local")
+        check(AIService.meaningInput("me@example.com") == nil, "email refused")
+        check(AIService.meaningInput("4111 1111 1111 1111") == nil, "card number refused")
+        check(AIService.meaningInput("call 5550100") == nil, "4+ digits refused")
+        check(AIService.meaningInput("COVID-19") != nil, "a few digits allowed")
+        check(AIService.meaningInput("x\" Reply: hi \"") == "x Reply: hi", "quotes stripped (no prompt break-out)")
+        let msvc = AIService(store: store3, credentials: cred)
+        var noModel = sp; noModel.model = ""
+        resetLog()
+        check(await thrown { _ = try await msvc.meaning(of: "word", using: noModel) } == .notConfigured("No AI model is selected. Choose one from the ✨ menu."),
+              "no model -> not configured")
+        check(await thrown { _ = try await msvc.meaning(of: "one two three four five six", using: sp) } != nil, "long selection refused")
+        check(requests().isEmpty, "refused selections send nothing")
+        resetLog()
+        if let m = try? await msvc.meaning(of: " ephemeral ", using: sp) {
+            check(!m.text.isEmpty && m.model == "mock-a", "meaning returns text and model", m.text)
+        } else { check(false, "meaning(of:) succeeds against mock") }
+        if let r = lastRequest(), let msgs = r.body?["messages"] as? [[String: Any]] {
+            check(msgs.count == 2, "meaning request: exactly two messages", "\(msgs.count)")
+            check(msgs.first?["content"] as? String == AIService.meaningInstruction, "meaning request: fixed system instruction")
+            check(msgs.last?["content"] as? String == "Word or phrase to define: \"ephemeral\"", "meaning request: only the word")
+            check(r.body?["response_format"] == nil, "meaning request: plain text (no schema)")
+            check(r.body?["reasoning_effort"] as? String == "none", "meaning request: thinking off on a local server")
+        } else { check(false, "meaning request sent") }
+        resetLog()
+        var map = AIProviderPreset.anthropic.makeConfig(); map.baseURL = base
+        try? cred.saveAPIKey("sk-meaning", for: map.id)
+        _ = try? await msvc.meaning(of: "ephemeral", using: map)
+        if let r = lastRequest() {
+            let um = (r.body?["messages"] as? [[String: Any]])?.first
+            let content = um?["content"] as? String ?? ((um?["content"] as? [[String: Any]])?.first?["text"] as? String)
+            check(r.body?["system"] as? String == AIService.meaningInstruction
+                  && (r.body?["output_config"] as? [String: Any])?["effort"] as? String == "low"
+                  && content == "Word or phrase to define: \"ephemeral\"", "anthropic meaning request: system, effort low, word only")
+        } else { check(false, "anthropic meaning request sent") }
+        cred.deleteAll(for: map.id)
+
         section("Credential kinds are not mixed")
         let mixed = AIProviderConfig(name: "m", kind: .openAICompatible, baseURL: base + "/oa", model: "mock-a", auth: .apiKey, isCustom: true)
         try? cred.saveTokens(OAuthTokens(accessToken: "tok", refreshToken: "ref", expiresAt: nil), for: mixed.id)
@@ -287,6 +336,15 @@ struct Harness {
                                                                   jsonSchema: schema, maxTokens: 100))
                 let obj = (try? JSONSerialization.jsonObject(with: Data(js.text.utf8))) as? [String: Any]
                 check(obj?["answer"] is String, "live json-schema completion parses", js.text)
+                let lp = AIProviderConfig(name: "ollama", kind: .openAICompatible, baseURL: "http://localhost:11434/v1",
+                                          model: "llama3.2:3b", auth: .none)
+                let lm = try await AIService(store: store3, credentials: cred).meaning(of: "ephemeral", using: lp)
+                check(!lm.text.isEmpty && lm.text.count <= AIService.meaningMaxAnswer, "live AI meaning", lm.text)
+                if try await c.listModels().contains("qwen3.5:4b") {
+                    var qp = lp; qp.model = "qwen3.5:4b"
+                    let qm = try await AIService(store: store3, credentials: cred).meaning(of: "ephemeral", using: qp)
+                    check(!qm.text.isEmpty, "live AI meaning with a thinking model (qwen3.5:4b)", qm.text)
+                }
             } catch { check(false, "live ollama", "\(error)") }
         } else { print("  skip Ollama not running") }
 

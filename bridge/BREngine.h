@@ -33,6 +33,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Delete the whole profile (cookies, cache, site storage) at the next launch, before CEF starts.
 + (void)scheduleProfileWipeOnNextLaunch;
 
+/// Whether the page context menu offers "AI Meaning" for a text selection. Main thread, default NO.
++ (void)setOffersAIMeaning:(BOOL)offers;
++ (BOOL)offersAIMeaning;
+
 /// Close all live tabs, then quit the message loop. Safe to call repeatedly: each call
 /// re-issues close on tabs still alive (e.g. after the user chose "Stay").
 + (void)requestQuit;

@@ -19,6 +19,9 @@ typedef NS_ENUM(NSInteger, BRTerminationStatus) {
 /// All callbacks arrive on the main thread.
 @protocol BRTabDelegate <NSObject>
 @optional
+/// The user chose "AI Meaning" in the page context menu. |text| is the trimmed selection;
+/// |point| is where the menu was opened, in tab.view's coordinates (AppKit, bottom-left origin).
+- (void)tab:(BRTab *)tab requestsAIMeaningOfText:(NSString *)text atPoint:(NSPoint)point;
 - (void)tab:(BRTab *)tab didChangeTitle:(NSString *)title;
 - (void)tab:(BRTab *)tab didChangeURL:(NSURL *)url NS_SWIFT_NAME(tab(_:didChangeURL:));
 - (void)tab:(BRTab *)tab didChangeLoadProgress:(double)progress;   // 0.0 - 1.0

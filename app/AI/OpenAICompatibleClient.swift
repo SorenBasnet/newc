@@ -28,6 +28,7 @@ struct OpenAICompatibleClient: AIClient {
         messages.append(["role": "user", "content": r.userText])
         var body: [String: Any] = ["model": model, "messages": messages]
         body[host?.lowercased() == "api.openai.com" ? "max_completion_tokens" : "max_tokens"] = r.maxTokens
+        if let e = r.reasoningEffort, !e.isEmpty { body["reasoning_effort"] = e }
         if let schema = r.jsonSchema {
             body["response_format"] = ["type": "json_schema",
                                        "json_schema": ["name": "newc_output", "schema": schema.foundationObject, "strict": true] as [String: Any]] as [String: Any]

@@ -6,6 +6,9 @@ struct AICompletionRequest {
     var jsonSchema: JSONValue? = nil
     var maxTokens: Int = 1024
     var effort: String? = nil
+    /// OpenAI-compatible `reasoning_effort` (e.g. "none" turns off thinking on local Ollama
+    /// models). Sent only when set; not every server accepts it.
+    var reasoningEffort: String? = nil
 }
 
 struct AICompletion: Equatable {

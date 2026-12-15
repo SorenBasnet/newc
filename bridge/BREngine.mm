@@ -18,6 +18,7 @@ bool g_initialized = false;
 bool g_shutdown = false;
 bool g_quitting = false;
 bool g_loop_quit = false;
+bool g_offers_ai_meaning = false;  // main thread only
 int g_devtools = 0;  // live DevTools browsers (not tabs); quit waits for them too
 NSMutableArray<BRTab*>* g_tabs = nil;  // strong refs, main thread only
 
@@ -35,6 +36,9 @@ void QuitLoopIfDone() {
 }  // namespace
 
 @implementation BREngine
+
++ (void)setOffersAIMeaning:(BOOL)offers { g_offers_ai_meaning = offers; }
++ (BOOL)offersAIMeaning { return g_offers_ai_meaning; }
 
 + (BOOL)loadFramework {
   if (g_loader) return YES;

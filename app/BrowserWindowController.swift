@@ -50,6 +50,20 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         NotificationCenter.default.addObserver(self, selector: #selector(downloadsChanged(_:)),
                                                name: .downloadsDidChange, object: nil)
         updateDownloadsButton()
+        NotificationCenter.default.addObserver(self, selector: #selector(syncAIMeaningOffer),
+                                               name: .aiProvidersDidChange, object: nil)
+        syncAIMeaningOffer()
+    }
+
+    /// The "AI Meaning" context-menu item is offered only while a model is chosen.
+    @objc private func syncAIMeaningOffer() {
+        let model = AIProviderStore.shared.activeProvider?.model ?? ""
+        BREngine.setOffersAIMeaning(!model.isEmpty)
+    }
+
+    func tab(_ tab: BRTab, requestsAIMeaningOfText text: String, at point: NSPoint) {
+        guard tab === active?.tab else { return }
+        AIMeaningPopover.show(word: text, at: point, in: tab.view)
     }
 
     private static func barButton(_ symbol: String, _ label: String) -> NSButton {
@@ -184,7 +198,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         if !keepRestore { restoreItem = nil }   // any other selection is the user's choice
         if index != activeIndex { items.forEach { $0.lastPopupChild = nil } }   // end popup ordering chains
         if findVisible && index != activeIndex { hideFind(refocus: false) }   // find state is per-tab: end it
-        if index != activeIndex { closePermissionPopover() }   // prompts belong to their tab; queued ones stay
+        if index != activeIndex { closePermissionPopover(); AIMeaningPopover.closeCurrent() }   // prompts belong to their tab; queued ones stay
         activeIndex = index
         for (i, item) in items.enumerated() {
             item.tab.view.isHidden = i != index
@@ -406,6 +420,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     // MARK: Window
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        AIMeaningPopover.closeCurrent()
         // Closing the window quits, whatever the tab count. The bridge closes every tab.
         NSApp.terminate(nil)
         return false
@@ -455,6 +470,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
 
     func tab(_ tab: BRTab, renderProcessTerminated status: BRTerminationStatus) {
         guard let i = index(of: tab), let content = window.contentView else { return }
+        AIMeaningPopover.closeCurrent()
         let item = items[i]
         item.crashView?.removeFromSuperview()
         let view = CrashView(status: status) { [weak self, weak item] in
@@ -474,7 +490,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         ])
         item.crashStatus = status
         item.crashView = view
-        if i == activeIndex { hideFindUI(); closePermissionPopover() }
+        if i == activeIndex { hideFindUI(); closePermissionPopover(); AIMeaningPopover.closeCurrent() }
         refreshChrome()
     }
 
@@ -491,7 +507,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     func tabDidClose(_ tab: BRTab) {
         guard let i = index(of: tab) else { return }
         items[i].crashView?.removeFromSuperview()
-        if i == activeIndex { hideFindUI(); closePermissionPopover() }   // find state belonged to the tab that is going away
+        if i == activeIndex { hideFindUI(); closePermissionPopover(); AIMeaningPopover.closeCurrent() }   // find state belonged to the tab that is going away
         tab.view.removeFromSuperview()
         let removed = items.remove(at: i)
         if restoreItem === removed { restoreItem = nil }

@@ -3,6 +3,7 @@
 
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
+#include "include/cef_context_menu_handler.h"
 #import "BRClientHandlers.h"
 #include "include/cef_find_handler.h"
 #include "include/cef_image.h"
@@ -163,7 +164,8 @@ class BRClient : public CefClient,
                  public CefJSDialogHandler,
                  public CefKeyboardHandler,
                  public CefFindHandler,
-                 public CefRequestHandler {
+                 public CefRequestHandler,
+                 public CefContextMenuHandler {
  public:
   explicit BRClient(BRTab* tab)
       : tab_(tab), download_(BRMakeDownloadHandler(tab)), permission_(BRMakePermissionHandler(tab)) {}
@@ -178,6 +180,55 @@ class BRClient : public CefClient,
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+
+  // CefContextMenuHandler: adds "AI Meaning" under Copy for a short, non-editable selection.
+  // The text is re-derived from |params| in OnContextMenuCommand (CEF guarantees the same values),
+  // so no per-tab state is kept and nothing can go stale or be missed if dismissal is ordered
+  // before the command.
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                           CefRefPtr<CefContextMenuParams> params,
+                           CefRefPtr<CefMenuModel> model) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (![BREngine offersAIMeaning]) return;
+    if (AIMeaningText(params) == nil) return;
+    int copy = model->GetIndexOf(MENU_ID_COPY);
+    if (copy >= 0) {
+      model->InsertItemAt(static_cast<size_t>(copy) + 1, MENU_ID_USER_FIRST, "AI Meaning");
+    } else {
+      model->AddItem(MENU_ID_USER_FIRST, "AI Meaning");
+    }
+  }
+
+  bool OnContextMenuCommand(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+                            CefRefPtr<CefContextMenuParams> params, int command_id,
+                            EventFlags) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (command_id != MENU_ID_USER_FIRST) return false;
+    BRTab* tab = tab_;
+    NSString* text = AIMeaningText(params);
+    if (!tab || !text) return true;
+    id<BRTabDelegate> d = tab.delegate;
+    if (![d respondsToSelector:@selector(tab:requestsAIMeaningOfText:atPoint:)]) return true;
+    // CEF x/y are DIPs from the browser view's top-left; convert to tab.view (AppKit).
+    NSPoint point = NSZeroPoint;
+    NSView* child = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
+    NSView* host = tab.view;
+    if (child && host) {
+      CGFloat y = child.isFlipped ? params->GetYCoord() : child.bounds.size.height - params->GetYCoord();
+      point = [host convertPoint:NSMakePoint(params->GetXCoord(), y) fromView:child];
+    }
+    // Deferred so the NSMenu tracking loop unwinds before a transient popover opens.
+    __weak BRTab* weakTab = tab;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      BRTab* t = weakTab;
+      id<BRTabDelegate> del = t.delegate;
+      if (t && [del respondsToSelector:@selector(tab:requestsAIMeaningOfText:atPoint:)]) {
+        [del tab:t requestsAIMeaningOfText:text atPoint:point];
+      }
+    });
+    return true;
+  }
 
   // CefRequestHandler: renderer crashed or was killed.
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus status, int,
@@ -310,6 +361,29 @@ class BRClient : public CefClient,
   }
 
  private:
+  // Trimmed selection when it qualifies for AI Meaning, else nil.
+  static NSString* AIMeaningText(CefRefPtr<CefContextMenuParams> params) {
+    if (!(params->GetTypeFlags() & CM_TYPEFLAG_SELECTION)) return nil;
+    if ((params->GetTypeFlags() & CM_TYPEFLAG_EDITABLE) || params->IsEditable()) return nil;
+    NSString* text = [Str(params->GetSelectionText())
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (text.length < 1 || text.length > 60) return nil;
+    NSCharacterSet* breaks = NSCharacterSet.newlineCharacterSet;
+    if ([text rangeOfCharacterFromSet:breaks].location != NSNotFound) return nil;
+    // Likely form data (emails, card numbers): no item.
+    if ([text rangeOfString:@"@"].location != NSNotFound) return nil;
+    NSUInteger digits = 0;
+    NSCharacterSet* decimals = NSCharacterSet.decimalDigitCharacterSet;
+    for (NSUInteger i = 0; i < text.length; i++) {
+      if ([decimals characterIsMember:[text characterAtIndex:i]] && ++digits >= 4) return nil;
+    }
+    NSUInteger words = 0;
+    for (NSString* w in [text componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+      if (w.length) words++;
+    }
+    return (words >= 1 && words <= 5) ? text : nil;
+  }
+
   static NSString* Str(const CefString& s) {
     return [NSString stringWithUTF8String:s.ToString().c_str()] ?: @"";
   }
