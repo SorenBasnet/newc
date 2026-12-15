@@ -42,6 +42,9 @@ resolves the newest stable 7871 build from the official index; override with `CE
 - Run cefsimple: `open build/cef/tests/cefsimple/Release/cefsimple.app`
 - Build app: `scripts/build_app.sh` (CMake+Ninja, out of tree in build/app)
 - Run app: `scripts/run_app.sh` (runs `build/app/Release/newc.app/Contents/MacOS/newc`; or `open build/app/Release/newc.app`)
+- Signing: `scripts/build_app.sh` signs the whole bundle via `scripts/sign_app.sh` (ad-hoc, or the
+  "newc Local Signing" certificate once `scripts/make_signing_cert.sh` has been run; that one-time
+  script adds a self-signed cert to the user's login keychain, so only the user runs it)
 - Clean: `rm -rf build/`
 
 ## Workflow

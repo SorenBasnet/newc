@@ -7,6 +7,7 @@
 #include "include/cef_find_handler.h"
 #include "include/cef_image.h"
 #include "include/cef_keyboard_handler.h"
+#include "include/cef_request_handler.h"
 #include "include/cef_jsdialog_handler.h"
 #include <cmath>
 #include "include/wrapper/cef_helpers.h"
@@ -50,6 +51,10 @@ typedef NS_ENUM(NSInteger, BRTabState) {
 - (void)refreshZoom;
 - (void)br_unloadDialogWithCallback:(CefRefPtr<CefJSDialogCallback>)callback;
 - (void)br_closeCancelled:(BOOL)wasClosing;
+- (void)br_renderProcessTerminated:(BRTerminationStatus)status;
+- (void)br_closeBrowserNow;
+- (NSString *)br_devToolsTitle;
+- (void)br_setDevToolsWindow:(NSWindow *)window;
 @end
 
 @interface BRTab (Focus)
@@ -90,6 +95,66 @@ class BRFaviconCallback : public CefDownloadImageCallback {
   DISALLOW_COPY_AND_ASSIGN(BRFaviconCallback);
 };
 
+// Minimal client for the DevTools browser. It is deliberately NOT a BRClient: its callbacks must
+// never reach the tab's state, the engine registry or the quit sequence. The only thing it does
+// is name the window. DoClose is left at its default (false), so CEF closes the DevTools window
+// itself. Holds the tab weakly (read-only, for the title).
+class BRDevToolsClient : public CefClient, public CefLifeSpanHandler, public CefDisplayHandler {
+ public:
+  explicit BRDevToolsClient(BRTab* tab) : tab_(tab) {}
+  CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+
+  // DevTools frontend popups never become stray browsers. A user-gesture http(s) link goes to
+  // the owning tab's new-tab path.
+  bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int, const CefString& target_url,
+                     const CefString&, CefLifeSpanHandler::WindowOpenDisposition, bool user_gesture,
+                     const CefPopupFeatures&, CefWindowInfo&, CefRefPtr<CefClient>&,
+                     CefBrowserSettings&, CefRefPtr<CefDictionaryValue>&, bool*) override {
+    CEF_REQUIRE_UI_THREAD();
+    NSString* url = [NSString stringWithUTF8String:target_url.ToString().c_str()] ?: @"";
+    BRTab* tab = tab_;
+    if (tab && user_gesture && ([url hasPrefix:@"http://"] || [url hasPrefix:@"https://"])) {
+      __weak BRTab* weakTab = tab;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [weakTab br_popupToURL:url inBackground:NO currentTab:NO];
+      });
+    }
+    return true;
+  }
+
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    [BREngine devToolsBrowserOpened];
+    if ([BREngine isQuitting] || !tab_) {
+      browser->GetHost()->CloseBrowser(true);  // opened too late: close it right away
+      return;
+    }
+    SetTitle(browser);
+  }
+  void OnBeforeClose(CefRefPtr<CefBrowser>) override {
+    CEF_REQUIRE_UI_THREAD();
+    [BREngine devToolsBrowserClosed];
+  }
+  void OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString&) override {
+    CEF_REQUIRE_UI_THREAD();
+    SetTitle(browser);
+  }
+
+ private:
+  void SetTitle(CefRefPtr<CefBrowser> browser) {
+    BRTab* tab = tab_;
+    if (!tab) return;
+    NSView* view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
+    NSWindow* window = view.window;
+    window.title = [tab br_devToolsTitle];
+    [tab br_setDevToolsWindow:window];
+  }
+  __weak BRTab* tab_;
+  IMPLEMENT_REFCOUNTING(BRDevToolsClient);
+  DISALLOW_COPY_AND_ASSIGN(BRDevToolsClient);
+};
+
 // Client holds the tab weakly. The engine registry keeps the tab alive until OnBeforeClose.
 class BRClient : public CefClient,
                  public CefLifeSpanHandler,
@@ -97,7 +162,8 @@ class BRClient : public CefClient,
                  public CefLoadHandler,
                  public CefJSDialogHandler,
                  public CefKeyboardHandler,
-                 public CefFindHandler {
+                 public CefFindHandler,
+                 public CefRequestHandler {
  public:
   explicit BRClient(BRTab* tab)
       : tab_(tab), download_(BRMakeDownloadHandler(tab)), permission_(BRMakePermissionHandler(tab)) {}
@@ -111,6 +177,22 @@ class BRClient : public CefClient,
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  // CefRequestHandler: renderer crashed or was killed.
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus status, int,
+                                 const CefString&) override {
+    CEF_REQUIRE_UI_THREAD();
+    BRTerminationStatus s;
+    switch (status) {
+      case TS_ABNORMAL_TERMINATION: s = BRTerminationStatusAbnormal; break;
+      case TS_PROCESS_WAS_KILLED: s = BRTerminationStatusKilled; break;
+      case TS_PROCESS_CRASHED: s = BRTerminationStatusCrashed; break;
+      case TS_PROCESS_OOM: s = BRTerminationStatusOutOfMemory; break;
+      default: s = BRTerminationStatusOther; break;
+    }
+    [tab_ br_renderProcessTerminated:s];
+  }
 
   void OnFindResult(CefRefPtr<CefBrowser>, int, int count, const CefRect&, int activeMatchOrdinal,
                     bool finalUpdate) override {
@@ -182,6 +264,8 @@ class BRClient : public CefClient,
   bool DoClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
     NSView* child = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
+    // The close is proceeding (beforeunload allowed it): DevTools goes with the page.
+    browser->GetHost()->CloseDevTools();
     // Deferred so CEF's call stack unwinds before the view goes away.
     dispatch_async(dispatch_get_main_queue(), ^{ [child removeFromSuperview]; });
     return true;
@@ -247,6 +331,7 @@ class BRClient : public CefClient,
   BOOL _unloadDialogPending;
   NSUInteger _faviconGeneration;
   NSMutableDictionary<NSString *, NSImage *> *_faviconCache;  // page URL (no fragment) -> icon
+  __weak NSWindow *_devToolsWindow;  // for title updates only
   BOOL _closeAfterDialog;  // close requested while a (navigation) beforeunload dialog was up
   NSURL *_initialURL;
   NSMutableArray<void (^)(void)> *_queued;
@@ -306,7 +391,7 @@ class BRClient : public CefClient,
   browser->GetHost()->WasResized();
   if (_closeRequested || [BREngine isQuitting]) {
     _state = BRTabStateClosing;
-    browser->GetHost()->CloseBrowser(false);
+    [self br_closeBrowserNow];
     [_queued removeAllObjects];
     return;
   }
@@ -391,11 +476,59 @@ class BRClient : public CefClient,
       if (_unloadDialogPending) {
         _closeAfterDialog = YES;  // issued when the dialog ends with "Leave"
       } else if (_browser) {
-        _browser->GetHost()->CloseBrowser(false);
+        [self br_closeBrowserNow];
       }
       break;
     default:  // Creating: closed in br_afterCreated. Closed: nothing to do.
       break;
+  }
+}
+
+// DevTools is closed in BRClient::DoClose, once the close is really proceeding (not on "Stay").
+- (void)br_closeBrowserNow {
+  if (!_browser) return;
+  _browser->GetHost()->CloseBrowser(false);
+}
+
+#pragma mark - DevTools
+
+- (BOOL)hasDevTools {
+  return _browser && _browser->GetHost()->HasDevTools();
+}
+
+- (NSString *)br_devToolsTitle {
+  NSString *name = self.title.length ? self.title : (self.url.absoluteString ?: @"");
+  return [@"DevTools: " stringByAppendingString:name];
+}
+
+- (void)showDevTools {
+  if (_closeRequested) return;
+  [self whenReady:^(CefRefPtr<CefBrowser> b) {
+    // Already open: CEF just focuses it and ignores the arguments.
+    CefWindowInfo info;  // no parent: CEF creates its own top-level window
+    info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+    b->GetHost()->ShowDevTools(info, new BRDevToolsClient(self), CefBrowserSettings(), CefPoint());
+  }];
+}
+
+- (void)closeDevTools {
+  [self whenReady:^(CefRefPtr<CefBrowser> b) { b->GetHost()->CloseDevTools(); }];
+}
+
+- (void)br_setDevToolsWindow:(NSWindow *)window { _devToolsWindow = window; }
+
+- (void)br_renderProcessTerminated:(BRTerminationStatus)status {
+  if (_state == BRTabStateClosed) return;
+  id<BRTabDelegate> d = _delegate;
+  BOOL wasLoading = self.isLoading;
+  self.isLoading = NO;  // already NO when the delegate hears about the termination
+  if ([d respondsToSelector:@selector(tab:renderProcessTerminated:)]) {
+    [d tab:self renderProcessTerminated:status];
+  }
+  if (wasLoading) {
+    if ([d respondsToSelector:@selector(tab:didChangeLoadingState:)]) {
+      [d tab:self didChangeLoadingState:NO];
+    }
   }
 }
 
@@ -425,7 +558,7 @@ class BRClient : public CefClient,
       [s br_closeCancelled:(closeAfter || s->_closeRequested || s->_state == BRTabStateClosing)];
     } else if (closeAfter && s->_state == BRTabStateClosing && s->_browser) {
       // Cmd-Q arrived while a navigation's dialog was up: carry out that close now.
-      s->_browser->GetHost()->CloseBrowser(false);
+      [s br_closeBrowserNow];
     }
   };
   NSWindow *w = _hostView.window;
@@ -527,6 +660,7 @@ class BRClient : public CefClient,
 
 - (void)br_titleChanged:(NSString *)title {
   self.title = title;
+  _devToolsWindow.title = [self br_devToolsTitle];
   id<BRTabDelegate> d = _delegate;
   if ([d respondsToSelector:@selector(tab:didChangeTitle:)]) [d tab:self didChangeTitle:title];
 }

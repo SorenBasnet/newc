@@ -186,7 +186,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         if findVisible && index != activeIndex { hideFind(refocus: false) }   // find state is per-tab: end it
         if index != activeIndex { closePermissionPopover() }   // prompts belong to their tab; queued ones stay
         activeIndex = index
-        for (i, item) in items.enumerated() { item.tab.view.isHidden = i != index }
+        for (i, item) in items.enumerated() {
+            item.tab.view.isHidden = i != index
+            item.crashView?.isHidden = i != index
+        }
         refreshChrome(resetAddress: true)
         if focusPage { items[index].tab.focus() }
         showNextPermissionPrompt()
@@ -260,8 +263,12 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
 
     // MARK: Actions (menu items go through AppDelegate)
 
-    @objc func goBack(_ sender: Any?) { active?.tab.goBack() }
-    @objc func goForward(_ sender: Any?) { active?.tab.goForward() }
+    @objc func goBack(_ sender: Any?) { active.map(clearCrash); active?.tab.goBack() }
+    @objc func goForward(_ sender: Any?) { active.map(clearCrash); active?.tab.goForward() }
+    @objc func toggleDevTools(_ sender: Any?) {
+        guard let tab = active?.tab else { return }
+        if tab.hasDevTools { tab.closeDevTools() } else { tab.showDevTools() }
+    }
     @objc func reload(_ sender: Any?) { active?.tab.reload() }
     @objc func stop(_ sender: Any?) { active?.tab.stopLoading() }
     @objc func reloadOrStop(_ sender: Any?) { (active?.isLoading ?? false) ? stop(sender) : reload(sender) }
@@ -305,6 +312,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
 
     func openInCurrentTab(_ url: URL) {
         guard let item = active else { openInNewTab(url); return }
+        clearCrash(item)
         item.tab.navigate(to: url)
         item.tab.focus()
     }
@@ -383,6 +391,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     private func submit(_ text: String) -> Bool {
         guard let url = AddressNormalizer.url(from: text), let item = active else { return false }
         addressField.stringValue = url.absoluteString
+        clearCrash(item)
         item.tab.navigate(to: url)
         item.tab.focus()
         return true
@@ -439,12 +448,49 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     func tab(_ tab: BRTab, didChangeLoadingState isLoading: Bool) {
         guard let i = index(of: tab) else { return }
         items[i].isLoading = isLoading
+        if isLoading { clearCrash(items[i]) }
         if isLoading { items[i].progress = tab.loadProgress }
+        refreshChrome()
+    }
+
+    func tab(_ tab: BRTab, renderProcessTerminated status: BRTerminationStatus) {
+        guard let i = index(of: tab), let content = window.contentView else { return }
+        let item = items[i]
+        item.crashView?.removeFromSuperview()
+        let view = CrashView(status: status) { [weak self, weak item] in
+            guard let self, let item else { return }
+            self.clearCrash(item)
+            item.tab.reload()
+        }
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.isHidden = i != activeIndex
+        let page = tab.view
+        content.addSubview(view, positioned: .above, relativeTo: page)
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: page.topAnchor),
+            view.leadingAnchor.constraint(equalTo: page.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: page.trailingAnchor),
+            view.bottomAnchor.constraint(equalTo: page.bottomAnchor),
+        ])
+        item.crashStatus = status
+        item.crashView = view
+        if i == activeIndex { hideFindUI(); closePermissionPopover() }
+        refreshChrome()
+    }
+
+    /// Removes the crash overlay (next load started or the user navigated).
+    private func clearCrash(_ item: TabItem) {
+        guard item.isCrashed else { return }
+        item.crashView?.removeFromSuperview()
+        item.crashView = nil
+        item.crashStatus = nil
+        if item === active, window.firstResponder == nil || window.firstResponder === window { item.tab.focus() }
         refreshChrome()
     }
 
     func tabDidClose(_ tab: BRTab) {
         guard let i = index(of: tab) else { return }
+        items[i].crashView?.removeFromSuperview()
         if i == activeIndex { hideFindUI(); closePermissionPopover() }   // find state belonged to the tab that is going away
         tab.view.removeFromSuperview()
         let removed = items.remove(at: i)
@@ -651,7 +697,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
             }
         }
         if mods == [.command, .option], chars == "i" {
-            return run { }   // DevTools: reserved now, implemented in week 7
+            return run { toggleDevTools(nil) }
         }
         if event.keyCode == 48 {                           // Tab
             if mods == .control { return run { showNextTab(nil) } }

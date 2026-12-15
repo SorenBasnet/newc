@@ -16,13 +16,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     // Menu actions, forwarded to the window controller.
     @objc func openLocation(_ sender: Any?) { browser?.focusAddress(sender) }
+    @objc func toggleDevTools(_ sender: Any?) { browser?.toggleDevTools(sender) }
     @objc func reloadPage(_ sender: Any?) { browser?.reload(sender) }
     @objc func stopPage(_ sender: Any?) { browser?.stop(sender) }
     @objc func goBack(_ sender: Any?) { browser?.goBack(sender) }
     @objc func goForward(_ sender: Any?) { browser?.goForward(sender) }
 
     @objc func newTab(_ sender: Any?) { browser?.newTab(sender) }
-    @objc func closeTab(_ sender: Any?) { browser?.closeActiveTab(sender) }
+    /// True unless another window (DevTools, Settings, ...) is key: browser-tab actions must not
+    /// act on the browser window from there.
+    private var browserIsKey: Bool {
+        guard let key = NSApp.keyWindow else { return true }
+        return key === browser?.window
+    }
+    @objc func closeTab(_ sender: Any?) {
+        if !browserIsKey { NSApp.keyWindow?.performClose(sender); return }
+        browser?.closeActiveTab(sender)
+    }
     @objc func nextTab(_ sender: Any?) { browser?.showNextTab(sender) }
     @objc func previousTab(_ sender: Any?) { browser?.showPreviousTab(sender) }
     @objc func selectTabByNumber(_ sender: NSMenuItem) { browser?.selectTab(number: sender.tag) }
@@ -101,10 +111,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard let b = browser else { return false }
+        if !browserIsKey {
+            switch item.action {
+            case #selector(closeTab(_:)): return NSApp.keyWindow?.styleMask.contains(.closable) ?? false
+            case #selector(newTab(_:)), #selector(showSettings(_:)), #selector(showDownloads(_:)),
+                 #selector(showHistory(_:)), #selector(reopenClosedTab(_:)), #selector(clearHistory(_:)),
+                 #selector(openHistoryItem(_:)):
+                break   // fall through to the normal rules below
+            case #selector(goBack(_:)), #selector(goForward(_:)), #selector(reloadPage(_:)), #selector(stopPage(_:)),
+                 #selector(openLocation(_:)), #selector(nextTab(_:)), #selector(previousTab(_:)),
+                 #selector(selectTabByNumber(_:)), #selector(showFind(_:)), #selector(findNextMatch(_:)),
+                 #selector(findPreviousMatch(_:)), #selector(zoomIn(_:)), #selector(zoomOut(_:)),
+                 #selector(zoomReset(_:)), #selector(toggleDevTools(_:)):
+                return false
+            default: break
+            }
+        }
         switch item.action {
         case #selector(goBack(_:)): return b.canGoBack
         case #selector(goForward(_:)): return b.canGoForward
-        case #selector(reloadPage(_:)): return b.hasTab
+        case #selector(reloadPage(_:)), #selector(toggleDevTools(_:)): return b.hasTab
         case #selector(stopPage(_:)): return b.pageIsLoading
         case #selector(openLocation(_:)): return b.hasTab
         case #selector(closeTab(_:)): return b.hasTab

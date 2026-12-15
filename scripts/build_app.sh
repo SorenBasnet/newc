@@ -21,3 +21,4 @@ cmake -G Ninja -DPROJECT_ARCH=arm64 -DCMAKE_BUILD_TYPE=Release \
   -DCEF_ROOT="$CEF_DIR" -DNEWC_CEF_DIR:INTERNAL="$CEF_DIR" \
   -S "$ROOT" -B "$BUILD"
 ninja -C "$BUILD" newc
+"$ROOT/scripts/sign_app.sh" "$BUILD/Release/newc.app"

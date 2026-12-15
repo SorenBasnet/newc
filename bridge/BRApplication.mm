@@ -20,6 +20,17 @@
 
 - (void)sendEvent:(NSEvent *)event {
   CefScopedSendingEvent sendingEventScoper;
+  // ⌘Q always goes through our quit sequence. Chrome's own windows (DevTools) would otherwise
+  // take it as a key equivalent and start Chrome's exit path, after which our quit cannot finish
+  // and the app hangs. Repeats (holding ⌘Q) are swallowed.
+  if (event.type == NSEventTypeKeyDown &&
+      (event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask &
+       (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl |
+        NSEventModifierFlagShift)) == NSEventModifierFlagCommand &&
+      [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"q"]) {
+    if (!event.isARepeat) [self terminate:self];
+    return;
+  }
   [super sendEvent:event];
 }
 

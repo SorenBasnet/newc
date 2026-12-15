@@ -10,6 +10,8 @@ protocol TabStripDelegate: AnyObject {
 final class TabView: NSView {
     weak var strip: TabStripView?
     var index = 0
+    private static let warning = NSImage(systemSymbolName: "exclamationmark.triangle.fill",
+                                          accessibilityDescription: "Page crashed")
     private let iconView = NSImageView()
     private let spinner = NSProgressIndicator()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -76,8 +78,13 @@ final class TabView: NSView {
     func configure(item: TabItem, selected: Bool) {
         titleLabel.stringValue = item.displayTitle
         toolTip = item.displayTitle
-        iconView.image = item.favicon ?? TabView.globe
-        iconView.contentTintColor = item.favicon == nil ? .secondaryLabelColor : nil
+        if item.isCrashed {
+            iconView.image = TabView.warning
+            iconView.contentTintColor = .systemOrange
+        } else {
+            iconView.image = item.favicon ?? TabView.globe
+            iconView.contentTintColor = item.favicon == nil ? .secondaryLabelColor : nil
+        }
         iconView.isHidden = item.isLoading
         if item.isLoading { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         isSelected = selected

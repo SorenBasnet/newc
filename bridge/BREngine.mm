@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include "include/cef_app.h"
+#include "include/cef_preference.h"
+#include "include/cef_values.h"
 #include "include/wrapper/cef_library_loader.h"
 
 namespace {
@@ -16,6 +18,7 @@ bool g_initialized = false;
 bool g_shutdown = false;
 bool g_quitting = false;
 bool g_loop_quit = false;
+int g_devtools = 0;  // live DevTools browsers (not tabs); quit waits for them too
 NSMutableArray<BRTab*>* g_tabs = nil;  // strong refs, main thread only
 
 NSMutableArray<BRTab*>* Tabs() {
@@ -24,7 +27,7 @@ NSMutableArray<BRTab*>* Tabs() {
 }
 
 void QuitLoopIfDone() {
-  if (g_quitting && !g_loop_quit && Tabs().count == 0) {
+  if (g_quitting && !g_loop_quit && Tabs().count == 0 && g_devtools == 0) {
     g_loop_quit = true;
     if (g_initialized && !g_shutdown) CefQuitMessageLoop();
   }
@@ -138,6 +141,20 @@ static void WipeProfileIfScheduled(NSURL* dir) {
     return NO;
   }
   g_initialized = true;
+  // Chrome's "Hold ⌘Q to Quit" panel (reached when a DevTools window is key) runs its own
+  // modal loop; our quit sequence then completes underneath it and the app freezes with the
+  // panel up. newc has its own quit flow (BRApplication terminate:), so turn the feature off.
+  // Global (local state) preference; set once the message loop is running (UI thread ready).
+  dispatch_async(dispatch_get_main_queue(), ^{
+    CefRefPtr<CefPreferenceManager> prefs = CefPreferenceManager::GetGlobalPreferenceManager();
+    CefRefPtr<CefValue> off = CefValue::Create();
+    off->SetBool(false);
+    CefString error;
+    if (!prefs || !prefs->HasPreference("browser.confirm_to_quit") ||
+        !prefs->SetPreference("browser.confirm_to_quit", off, error)) {
+      NSLog(@"newc: could not turn off confirm-to-quit: %s", error.ToString().c_str());
+    }
+  });
   return YES;
 }
 
@@ -168,6 +185,13 @@ static void WipeProfileIfScheduled(NSURL* dir) {
 
 + (void)unregisterTab:(BRTab *)tab {
   [Tabs() removeObjectIdenticalTo:tab];
+  QuitLoopIfDone();
+}
+
++ (void)devToolsBrowserOpened { g_devtools++; }
+
++ (void)devToolsBrowserClosed {
+  if (g_devtools > 0) g_devtools--;
   QuitLoopIfDone();
 }
 

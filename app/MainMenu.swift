@@ -77,6 +77,12 @@ enum MainMenu {
         add(m, "Zoom In", #selector(AppDelegate.zoomIn(_:)), "=", target: t)
         add(m, "Zoom Out", #selector(AppDelegate.zoomOut(_:)), "-", target: t)
         add(m, "Actual Size", #selector(AppDelegate.zoomReset(_:)), "0", target: t)
+        m.addItem(.separator())
+        let dev = NSMenu(title: "Developer")
+        add(dev, "Developer Tools", #selector(AppDelegate.toggleDevTools(_:)), "i", mods: [.command, .option], target: t)
+        let devItem = NSMenuItem(title: "Developer", action: nil, keyEquivalent: "")
+        devItem.submenu = dev
+        m.addItem(devItem)
         return m
     }
 

@@ -20,6 +20,10 @@ final class TabItem {
     weak var lastPopupChild: TabItem?
     /// Permission requests waiting for an answer (oldest first).
     var pendingPermissions: [PendingPermission] = []
+    /// Set while the renderer is dead; `crashView` overlays this tab's page.
+    var crashStatus: BRTerminationStatus?
+    var crashView: CrashView?
+    var isCrashed: Bool { crashStatus != nil }
     var zoomObservation: NSKeyValueObservation?
 
     init(tab: BRTab) { self.tab = tab }

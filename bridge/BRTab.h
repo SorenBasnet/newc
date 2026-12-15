@@ -7,6 +7,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class BRTab;
 
+/// Why a page's renderer process went away (CefRequestHandler::OnRenderProcessTerminated).
+typedef NS_ENUM(NSInteger, BRTerminationStatus) {
+  BRTerminationStatusAbnormal,     // non-zero exit status
+  BRTerminationStatusKilled,       // SIGKILL or task manager kill
+  BRTerminationStatusCrashed,      // segmentation fault
+  BRTerminationStatusOutOfMemory,  // out of memory
+  BRTerminationStatusOther,        // anything else (launch failure, unknown future values)
+};
+
 /// All callbacks arrive on the main thread.
 @protocol BRTabDelegate <NSObject>
 @optional
@@ -36,6 +45,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// The request went away without an answer (navigation, tab closed): remove its prompt.
 /// A late call to its `decide` block is ignored.
 - (void)tab:(BRTab *)tab permissionRequestCancelled:(uint64_t)requestId;
+/// The page's renderer process crashed or was killed. The tab stays valid; isLoading is NO
+/// (didChangeLoadingState: follows if it changed). reload starts a new renderer; close still works.
+- (void)tab:(BRTab *)tab renderProcessTerminated:(BRTerminationStatus)status;
 /// A close was cancelled by the page's beforeunload prompt ("Stay"). The tab is open and usable.
 - (void)tabDidCancelClose:(BRTab *)tab;
 /// The browser is fully destroyed. Swift may release the tab now.
@@ -83,6 +95,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)zoomIn;
 - (void)zoomOut;
 - (void)resetZoom;
+
+/// DevTools for this page in its own top-level window (brought to the front if already open).
+/// The DevTools browser is not a tab: no delegate callbacks, never in the tab registry. Closing
+/// the tab (or quitting) closes it first; closing only the DevTools window leaves the tab alone.
+/// Queued until the browser exists.
+- (void)showDevTools;
+- (void)closeDevTools;
+@property (nonatomic, readonly) BOOL hasDevTools;
 
 /// Begin closing. The tab is gone once the delegate receives tabDidClose:.
 /// Mandatory: the bridge keeps every tab alive until it is closed (quit waits for all tabs).

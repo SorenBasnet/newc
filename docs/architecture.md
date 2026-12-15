@@ -165,6 +165,40 @@ No bridge API is needed. Recently closed tabs (Cmd-Shift-T) are also Swift-only.
   view. A beforeunload "Stay" leaves the tab open. Closing the last tab closes the window.
 - **Quit / window close button:** unchanged; `NSApp.terminate` → `requestQuit` closes every tab.
 
+### DevTools and crashed pages (Phase 3, week 7)
+
+**DevTools** (`CefBrowserHost::ShowDevTools / CloseDevTools / HasDevTools`):
+- `-[BRTab showDevTools]`: opens DevTools for this tab in its own normal macOS window (or
+  brings an existing one to the front). The window title is "DevTools: <page title or URL>".
+- `-[BRTab closeDevTools]`, `@property (readonly) BOOL hasDevTools`.
+- The DevTools browser is NOT a tab. It never appears in the engine's tab registry, never
+  sends `BRTabDelegate` callbacks, and its `OnBeforeClose` must not touch the owning tab's
+  close state. DevTools is closed only once the tab's close really proceeds (`DoClose`, after
+  beforeunload), so "Stay" keeps it open. Quit waits for DevTools browsers too (a separate
+  counter in BREngine, not the tab registry) and must not hang. DevTools never opens its own
+  popup browsers; a user-clicked http(s) link from DevTools opens as a normal new tab. Closing the DevTools window alone does not affect the tab.
+- CEF opens DevTools as a **Chrome-style** window ("Alloy style is not supported for this
+  browser"), which has Chrome's own key handling. So `-[BRApplication sendEvent:]` takes ⌘Q before
+  any window sees it and runs our `terminate:` (repeats swallowed), and the bridge turns off
+  Chrome's `browser.confirm_to_quit` ("Hold ⌘Q to Quit" panel, whose modal loop froze our quit).
+- Shortcuts: when a non-browser window (DevTools, Settings, History, Downloads) is key, ⌘W
+  closes that window, and page actions (reload, find, zoom, back/forward...) are disabled.
+- Swift: View → Developer → "Developer Tools" (⌥⌘I) toggles DevTools for the active tab.
+
+**Crashed / killed renderer** (`CefRequestHandler::OnRenderProcessTerminated`):
+- New delegate callback `- (void)tab:(BRTab *)tab renderProcessTerminated:(BRTerminationStatus)status;`
+  (main thread). `BRTerminationStatus` (NS_ENUM, in BRTab.h): `BRTerminationStatusAbnormal`,
+  `Killed`, `Crashed`, `OutOfMemory`, `Other` (maps `cef_termination_status_t`; anything new → Other).
+- After it, `isLoading` is NO and the delegate also gets `didChangeLoadingState:` if it changed.
+  The tab object stays valid; `reload` starts a new renderer. `close` still works normally.
+- Swift shows a "page crashed" view over that tab's page (not other tabs): an icon, "This page
+  crashed" / "This page ran out of memory" / "This page was stopped", and a **Reload** button
+  (no Return key equivalent, so Return keeps working in the address and find bars).
+  The view is removed when the next load starts (`didChangeLoadingState:` → loading) or the
+  user navigates. The tab strip shows a warning icon instead of the favicon while crashed.
+- Testing: `chrome://crash` in the address bar should trigger it (Chromium debug URL; this CEF build has no `chrome://kill`).
+  The bridge adds nothing extra for testing; a killed renderer is tested with `kill` on its PID.
+
 ### AI model connection (Swift only; no bridge, no CEF)
 
 Groundwork for the future Simplified View (see ../agents-lab/reports/ai-simplified-view.md).

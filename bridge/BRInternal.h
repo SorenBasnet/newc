@@ -10,6 +10,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)unregisterTab:(BRTab *)tab;   // also completes a pending quit when the set empties
 + (BOOL)isQuitting;
 + (NSArray<BRTab *> *)liveTabs;   // snapshot, main thread
+/// DevTools browsers are counted separately from tabs; quit waits for the count to reach 0.
++ (void)devToolsBrowserOpened;
++ (void)devToolsBrowserClosed;   // also completes a pending quit
 /// A tab's close was cancelled (beforeunload "Stay"): abandon the quit in progress.
 + (void)quitCancelled;
 @end
