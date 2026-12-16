@@ -16,6 +16,19 @@ typedef NS_ENUM(NSInteger, BRTerminationStatus) {
   BRTerminationStatusOther,        // anything else (launch failure, unknown future values)
 };
 
+/// Readable text of a page's main frame (see docs/architecture.md, "Page text").
+@interface BRPageText : NSObject
+/// Whitespace-normalized text, at most 20,000 characters. EMPTY whenever `hasSensitiveForm` or `checkFailed` is YES.
+@property (nonatomic, readonly, copy) NSString *text;
+@property (nonatomic, readonly, copy) NSString *title;
+/// The text was cut at the 20,000-character cap.
+@property (nonatomic, readonly) BOOL truncated;
+/// A login, password, payment or editable field (or a login/checkout address) was found: no text.
+@property (nonatomic, readonly) BOOL hasSensitiveForm;
+/// The page could not be checked (timeout, DevTools error, parse failure): fails closed, no text.
+@property (nonatomic, readonly) BOOL checkFailed;
+@end
+
 /// All callbacks arrive on the main thread.
 @protocol BRTabDelegate <NSObject>
 @optional
@@ -24,6 +37,8 @@ typedef NS_ENUM(NSInteger, BRTerminationStatus) {
 - (void)tab:(BRTab *)tab requestsAIMeaningOfText:(NSString *)text atPoint:(NSPoint)point;
 /// The user chose "AI Explain" (a selection of 6+ words, up to 1000 characters). Same |point| rules.
 - (void)tab:(BRTab *)tab requestsAIExplanationOfText:(NSString *)text atPoint:(NSPoint)point;
+/// The user chose "AI Summarize Page" (anywhere outside an editable field, on an http(s) page).
+- (void)tab:(BRTab *)tab requestsAISummaryAtPoint:(NSPoint)point;
 - (void)tab:(BRTab *)tab didChangeTitle:(NSString *)title;
 - (void)tab:(BRTab *)tab didChangeURL:(NSURL *)url NS_SWIFT_NAME(tab(_:didChangeURL:));
 - (void)tab:(BRTab *)tab didChangeLoadProgress:(double)progress;   // 0.0 - 1.0
@@ -108,6 +123,12 @@ typedef NS_ENUM(NSInteger, BRTerminationStatus) {
 - (void)showDevTools;
 - (void)closeDevTools;
 @property (nonatomic, readonly) BOOL hasDevTools;
+
+/// Reads the main frame's text without injecting script. Pages with password or payment-card
+/// fields give `hasSensitiveForm`, pages that cannot be checked give `checkFailed`; both have no
+/// text. Non-http(s) main-frame URLs give nil. `completion` is
+/// called exactly once on the main thread: nil if the tab closed, crashed or navigated meanwhile.
+- (void)readablePageTextWithCompletion:(void (^)(BRPageText *_Nullable result))completion;
 
 /// Begin closing. The tab is gone once the delegate receives tabDidClose:.
 /// Mandatory: the bridge keeps every tab alive until it is closed (quit waits for all tabs).

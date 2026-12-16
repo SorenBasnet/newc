@@ -7,12 +7,18 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
     private static let padding: CGFloat = 18
 
     enum Mode {
-        case meaning, explanation
-        var title: String { self == .meaning ? "Meaning" : "Explanation" }
-        var busy: String { self == .meaning ? "Looking up…" : "Explaining…" }
-        var width: CGFloat { self == .meaning ? 380 : 460 }
-        /// Tallest the answer area gets before it scrolls (the answer is capped at 700 characters).
-        var maxBodyHeight: CGFloat { 260 }
+        case meaning, explanation, summary
+        var title: String {
+            switch self { case .meaning: return "Meaning"; case .explanation: return "Explanation"; case .summary: return "Summary" }
+        }
+        var busy: String {
+            switch self { case .meaning: return "Looking up…"; case .explanation: return "Explaining…"; case .summary: return "Reading page…" }
+        }
+        var width: CGFloat {
+            switch self { case .meaning: return 380; case .explanation: return 460; case .summary: return 480 }
+        }
+        /// Tallest the answer area gets before it scrolls (answers are capped at 700 / 1200 characters).
+        var maxBodyHeight: CGFloat { self == .summary ? 320 : 260 }
     }
 
     private let mode: Mode
@@ -26,6 +32,7 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
     private var docWidth: NSLayoutConstraint?
     private var scrollHeight: NSLayoutConstraint?
     private var task: Task<Void, Never>?
+    private weak var summaryTab: BRTab?
 
     static func closeCurrent() {
         guard let c = current else { return }
@@ -42,6 +49,15 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
         p.present(at: point, in: view)
     }
 
+    /// AI Summarize Page: reads `tab`'s text through the bridge, then summarizes it. The heading is the page title.
+    static func showSummary(of tab: BRTab, at point: NSPoint) {
+        closeCurrent()
+        let p = AIMeaningPopover(word: tab.title.trimmingCharacters(in: .whitespacesAndNewlines), mode: .summary)
+        p.summaryTab = tab
+        current = p
+        p.present(at: point, in: tab.view)
+    }
+
     private init(word: String, mode: Mode) {
         self.word = word
         self.mode = mode
@@ -52,7 +68,13 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
         let width = mode.width
         let textWidth = width - 2 * Self.padding
         let heading: NSTextField
-        if mode == .meaning {
+        if mode == .summary {
+            let name = word.isEmpty ? "This page" : word
+            heading = NSTextField(labelWithString: name)
+            heading.font = .boldSystemFont(ofSize: 15)
+            heading.lineBreakMode = .byTruncatingTail
+            heading.setAccessibilityLabel("Page: \(name)")
+        } else if mode == .meaning {
             heading = NSTextField(labelWithString: word)
             heading.font = .boldSystemFont(ofSize: 18)
             heading.lineBreakMode = .byTruncatingTail
@@ -144,6 +166,10 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
             return
         }
         let text = word, mode = self.mode
+        if mode == .summary {
+            runSummary(title: word, provider: provider)
+            return
+        }
         task = Task { @MainActor [weak self] in
             do {
                 let m = mode == .meaning
@@ -163,15 +189,55 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
         }
     }
 
+    private func runSummary(title: String, provider firstProvider: AIProviderConfig) {
+        guard let tab = summaryTab else { showError("Couldn't read this page."); return }
+        task = Task { @MainActor [weak self] in
+            // The bridge always answers once (nil if the tab closed or navigated). A late answer after
+            // this popover was closed is dropped by the cancellation check.
+            let page: BRPageText? = await withCheckedContinuation { c in
+                tab.readablePageText { c.resume(returning: $0) }
+            }
+            guard !Task.isCancelled, let self = self else { return }
+            guard let page = page else { self.showError("Couldn't read this page."); return }
+            if page.checkFailed {
+                self.showError("Couldn't check this page safely, so it wasn't summarized.")
+                return
+            }
+            if page.hasSensitiveForm {
+                self.showError("Summaries are off on pages with login or payment forms.")
+                return
+            }
+            guard let provider = AIService.shared.activeProvider, !provider.model.isEmpty else {
+                self.showError("No AI model is selected. Choose one from the ✨ menu.")
+                return
+            }
+            self.statusLabel.stringValue = "Summarizing…"
+            do {
+                let m = try await AIService.shared.summary(of: page.text, title: page.title.isEmpty ? title : page.title,
+                                                           using: provider)
+                guard !Task.isCancelled else { return }
+                self.showResult(m.text, model: provider.model, note: page.truncated ? "Summary of the first part of the page" : nil)
+            } catch {
+                if Task.isCancelled { return }
+                if let e = error as? AIError {
+                    if e == .cancelled { return }
+                    self.showError(e.userMessage)
+                } else {
+                    self.showError(error.localizedDescription)
+                }
+            }
+        }
+    }
+
     private func finishLoading() {
         spinner.stopAnimation(nil)
         spinner.superview?.isHidden = true
     }
 
-    private func showResult(_ text: String, model: String) {
+    private func showResult(_ text: String, model: String, note: String? = nil) {
         finishLoading()
         showBody(text)
-        footerLabel.stringValue = "✨ \(model) · AI can be wrong."
+        footerLabel.stringValue = (note.map { $0 + "\n" } ?? "") + "✨ \(model) · AI can be wrong."
         footerLabel.isHidden = false
         NSAccessibility.post(element: bodyLabel, notification: .layoutChanged)
     }

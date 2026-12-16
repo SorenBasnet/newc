@@ -7,10 +7,14 @@
 #import "BRClientHandlers.h"
 #include "include/cef_find_handler.h"
 #include "include/cef_image.h"
+#include "include/cef_devtools_message_observer.h"
 #include "include/cef_keyboard_handler.h"
+#include "include/cef_string_visitor.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_jsdialog_handler.h"
 #include <cmath>
+#include <functional>
+#include <vector>
 #include "include/wrapper/cef_helpers.h"
 
 typedef NS_ENUM(NSInteger, BRTabState) {
@@ -26,6 +30,27 @@ typedef NS_ENUM(NSInteger, BRTabState) {
 // Host view: tells the tab when it gets a window so the browser can be created.
 @interface BRHostView : NSView
 @property (nonatomic, weak) BRTab *tab;
+@end
+
+@interface BRPageText ()
+- (instancetype)initWithText:(NSString *)text title:(NSString *)title truncated:(BOOL)truncated
+            hasSensitiveForm:(BOOL)sensitive checkFailed:(BOOL)checkFailed;
+@end
+
+@implementation BRPageText
+- (instancetype)initWithText:(NSString *)text title:(NSString *)title truncated:(BOOL)truncated
+            hasSensitiveForm:(BOOL)sensitive checkFailed:(BOOL)checkFailed {
+  if ((self = [super init])) {
+    // A sensitive or unchecked page never carries text, whatever the caller passed.
+    BOOL blocked = sensitive || checkFailed;
+    _text = blocked ? @"" : [text copy];
+    _title = [title copy];
+    _truncated = blocked ? NO : truncated;
+    _hasSensitiveForm = sensitive;
+    _checkFailed = checkFailed;
+  }
+  return self;
+}
 @end
 
 @interface BRTab ()
@@ -56,6 +81,7 @@ typedef NS_ENUM(NSInteger, BRTabState) {
 - (void)br_closeBrowserNow;
 - (NSString *)br_devToolsTitle;
 - (void)br_setDevToolsWindow:(NSWindow *)window;
+- (void)br_cancelPageTextJobs;
 @end
 
 @interface BRTab (Focus)
@@ -156,6 +182,275 @@ class BRDevToolsClient : public CefClient, public CefLifeSpanHandler, public Cef
   DISALLOW_COPY_AND_ASSIGN(BRDevToolsClient);
 };
 
+// ---- Page text (docs/architecture.md, "Page text") ----
+// One job per readablePageTextWithCompletion: call. Stage 0 checks the URL, then asks the DevTools
+// protocol for the DOM tree (own session, no page JavaScript) and looks for login / payment /
+// editable fields (the JSON is parsed and walked on a background queue); only if none is found does
+// stage 1 ask the main frame for its text. Each stage has its own 3 s timeout. Everything except
+// the parse runs on the UI (= main) thread. The completion fires exactly once (|done_| guards every path).
+class BRPageTextJob : public CefDevToolsMessageObserver, public CefStringVisitor {
+ public:
+  enum Outcome { kNil, kSensitive, kCheckFailed, kText };
+  enum Scan { kScanClean, kScanSensitive, kScanFailed };
+
+  BRPageTextJob(BRTab* tab, void (^completion)(BRPageText*), std::function<void(BRPageTextJob*)> onDone)
+      : tab_(tab), completion_([completion copy]), on_done_(std::move(onDone)) {}
+
+  void Start(CefRefPtr<CefBrowser> browser) {
+    CEF_REQUIRE_UI_THREAD();
+    if (done_) return;
+    browser_ = browser;
+    CefRefPtr<CefFrame> frame = browser->GetMainFrame();
+    if (!frame) { Finish(kNil, nil, NO); return; }
+    frame_id_ = frame->GetIdentifier();
+    frame_url_ = frame->GetURL();
+    NSString* url = [NSString stringWithUTF8String:frame_url_.ToString().c_str()] ?: @"";
+    NSString* lower = url.lowercaseString;
+    if (![lower hasPrefix:@"http://"] && ![lower hasPrefix:@"https://"]) { Finish(kNil, nil, NO); return; }
+    if (SensitivePath(url)) { Finish(kSensitive, nil, NO); return; }
+    CefRefPtr<CefBrowserHost> host = browser->GetHost();
+    registration_ = host->AddDevToolsMessageObserver(this);
+    CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+    params->SetInt("depth", -1);
+    params->SetBool("pierce", true);
+    doc_id_ = registration_ ? host->ExecuteDevToolsMethod(0, "DOM.getDocument", params) : 0;
+    if (doc_id_ == 0) { Finish(kCheckFailed, nil, NO); return; }   // cannot check: fail closed
+    StartTimer(0);
+  }
+
+  // Tab closed, crashed or closing: no result.
+  void Cancel() { cancelled_ = true; Finish(kNil, nil, NO); }
+
+  // CefDevToolsMessageObserver
+  void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int message_id, bool success,
+                              const void* result, size_t size) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (done_ || message_id != doc_id_ || got_result_) return;
+    got_result_ = true;
+    // Release the DOM agent's state in our session (its result is ignored).
+    browser->GetHost()->ExecuteDevToolsMethod(0, "DOM.disable", nullptr);
+    if (!success || !result || size == 0) { Finish(kCheckFailed, nil, NO); return; }
+    // Parse and walk off the main thread; the answer comes back on main. The timer (stage 0) and
+    // Cancel() still apply meanwhile: |done_| is re-checked when the result arrives.
+    NSData* data = [NSData dataWithBytes:result length:size];
+    CefRefPtr<BRPageTextJob> self(this);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      Scan r = ScanTree(data);
+      dispatch_async(dispatch_get_main_queue(), ^{ self->ScanDone(r); });
+    });
+  }
+  void OnDevToolsAgentDetached(CefRefPtr<CefBrowser>) override { Timeout(stage_); }
+
+  // CefStringVisitor
+  void Visit(const CefString& string) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (done_ || stage_ != 1) return;
+    if (!SameFrame()) { Finish(kNil, nil, NO); return; }
+    BOOL truncated = NO;
+    NSString* text = Normalize([NSString stringWithUTF8String:string.ToString().c_str()] ?: @"", &truncated);
+    Finish(kText, text, truncated);
+  }
+
+ private:
+  void ScanDone(Scan r) {
+    if (done_) return;
+    if (r == kScanFailed) { Finish(kCheckFailed, nil, NO); return; }
+    if (r == kScanSensitive) { Finish(kSensitive, nil, NO); return; }
+    if (!SameFrame()) { Finish(kNil, nil, NO); return; }
+    CefRefPtr<CefFrame> frame = browser_ ? browser_->GetMainFrame() : nullptr;
+    if (!frame) { Finish(kNil, nil, NO); return; }
+    stage_ = 1;
+    StartTimer(1);   // a fresh 3 s for reading the text
+    frame->GetText(this);
+  }
+
+  void StartTimer(int stage) {
+    CefRefPtr<BRPageTextJob> self(this);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      self->Timeout(stage);
+    });
+  }
+
+  // Stage 0 failure = fail closed (check failed); stage 1 (reading text) failure = no result.
+  void Timeout(int stage) {
+    if (done_ || stage != stage_) return;
+    if (stage == 0) Finish(kCheckFailed, nil, NO); else Finish(kNil, nil, NO);
+  }
+
+  bool SameFrame() {
+    CefRefPtr<CefFrame> f = browser_ ? browser_->GetMainFrame() : nullptr;
+    return f && f->GetIdentifier() == frame_id_ && f->GetURL() == frame_url_;
+  }
+
+  // Login / checkout style paths (case-insensitive), by path segment.
+  static bool SensitivePath(NSString* url) {
+    NSURL* parsed = [NSURL URLWithString:url];
+    NSString* path = [parsed.path lowercaseString] ?: @"";
+    if ([path containsString:@"/account/login"]) return true;
+    for (NSString* seg in [path componentsSeparatedByString:@"/"]) {
+      if ([seg isEqualToString:@"auth"] || [seg isEqualToString:@"oauth"] || [seg isEqualToString:@"sso"]) return true;
+      for (NSString* pre in @[@"login", @"signin", @"sign-in", @"checkout", @"payment"]) {
+        if ([seg hasPrefix:pre]) return true;
+      }
+    }
+    return false;
+  }
+
+  static BOOL ContainsAny(NSString* hay, NSArray<NSString*>* needles) {
+    for (NSString* n in needles) if ([hay containsString:n]) return YES;
+    return NO;
+  }
+
+  // Parses the DOM.getDocument result and walks the whole tree (iteratively: no recursion limit).
+  // Runs on a background queue; touches no CEF object.
+  static Scan ScanTree(NSData* data) {
+    static NSArray<NSString*>* cardWords = @[@"cardnumber", @"card-number", @"card_number", @"cardnum",
+                                             @"cc-number", @"cc_number", @"ccnumber", @"cc-num", @"cvv",
+                                             @"cvc", @"securitycode", @"security-code"];
+    static NSArray<NSString*>* loginNames = @[@"pass", @"pwd", @"otp"];
+    static NSArray<NSString*>* actionWords = @[@"login", @"signin", @"sign-in", @"sign_in", @"log-in",
+                                               @"auth", @"session", @"checkout"];
+    static NSArray<NSString*>* frameWords = @[@"stripe", @"paypal", @"braintree", @"adyen", @"squareup",
+                                              @"checkout", @"payment", @"login", @"signin", @"sign-in",
+                                              @"accounts.", @"auth", @"oauth", @"sso", @"okta", @"auth0",
+                                              @"log-in", @"sign_in", @"pay.google", @"klarna",
+                                              @"applepay", @"apple-pay"];
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![json isKindOfClass:NSDictionary.class]) return kScanFailed;
+    id root = ((NSDictionary*)json)[@"root"];
+    if (![root isKindOfClass:NSDictionary.class]) return kScanFailed;
+    NSMutableArray<NSDictionary*>* stack = [NSMutableArray arrayWithObject:root];
+    NSUInteger visited = 0;
+    while (stack.count) @autoreleasepool {   // frees per-node temporaries as it goes
+      NSDictionary* node = stack.lastObject;
+      [stack removeLastObject];
+      if (++visited > 2000000) return kScanFailed;   // absurd tree
+      id rawName = node[@"nodeName"];
+      NSString* name = [rawName isKindOfClass:NSString.class] ? [(NSString*)rawName lowercaseString] : @"";
+      BOOL isInput = [name isEqualToString:@"input"];
+      BOOL isForm = [name isEqualToString:@"form"];
+      BOOL isFrame = [name isEqualToString:@"iframe"] || [name isEqualToString:@"frame"] ||
+                     [name isEqualToString:@"object"] || [name isEqualToString:@"embed"];
+      NSArray* attrs = [node[@"attributes"] isKindOfClass:NSArray.class] ? node[@"attributes"] : nil;
+      for (NSUInteger i = 0; attrs && i + 1 < attrs.count; i += 2) {
+        if (![attrs[i] isKindOfClass:NSString.class] || ![attrs[i + 1] isKindOfClass:NSString.class]) continue;
+        NSString* key = [attrs[i] lowercaseString];
+        NSString* val = [attrs[i + 1] lowercaseString];
+        // Text the user may be typing (drafts) would be part of the page text.
+        if ([key isEqualToString:@"contenteditable"] && ![val isEqualToString:@"false"]) return kScanSensitive;
+        if (isInput) {
+          if ([key isEqualToString:@"type"] && [val containsString:@"password"]) return kScanSensitive;
+          if ([key isEqualToString:@"autocomplete"]) {
+            for (NSString* tok in [val componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+              if ([tok hasPrefix:@"cc-"] || [tok isEqualToString:@"current-password"] ||
+                  [tok isEqualToString:@"new-password"] || [tok isEqualToString:@"one-time-code"] ||
+                  [tok isEqualToString:@"username"] || [tok isEqualToString:@"webauthn"]) return kScanSensitive;
+            }
+          }
+          if (([key isEqualToString:@"name"] || [key isEqualToString:@"id"]) &&
+              (ContainsAny(val, cardWords) || ContainsAny(val, loginNames))) return kScanSensitive;
+        } else if (isForm) {
+          if ([key isEqualToString:@"action"] && ContainsAny(val, actionWords)) return kScanSensitive;
+        } else if (isFrame) {
+          if (([key isEqualToString:@"src"] || [key isEqualToString:@"name"] || [key isEqualToString:@"id"] ||
+               [key isEqualToString:@"title"] || [key isEqualToString:@"data"]) && ContainsAny(val, frameWords))
+            return kScanSensitive;
+        }
+      }
+      for (NSString* k in @[@"children", @"shadowRoots", @"pseudoElements"]) {
+        id list = node[k];
+        if (![list isKindOfClass:NSArray.class]) continue;
+        for (id c in (NSArray*)list) if ([c isKindOfClass:NSDictionary.class]) [stack addObject:c];
+      }
+      for (NSString* k in @[@"contentDocument", @"templateContent", @"importedDocument"]) {
+        id c = node[k];
+        if ([c isKindOfClass:NSDictionary.class]) [stack addObject:c];
+      }
+    }
+    return kScanClean;
+  }
+
+  // Spaces/tabs -> one space, lines trimmed, blank-line runs -> one blank line; cap 20,000 units.
+  static NSString* Normalize(NSString* raw, BOOL* truncated) {
+    NSMutableArray<NSString*>* lines = [NSMutableArray array];
+    BOOL lastBlank = YES;
+    NSCharacterSet* ws = NSCharacterSet.whitespaceCharacterSet;
+    NSString* flat = [[raw stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+        stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    for (NSString* line in [flat componentsSeparatedByString:@"\n"]) {
+      NSString* t = [[[line componentsSeparatedByCharactersInSet:ws]
+          filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]] componentsJoinedByString:@" "];
+      if (t.length == 0) {
+        if (!lastBlank) [lines addObject:@""];
+        lastBlank = YES;
+      } else {
+        [lines addObject:t];
+        lastBlank = NO;
+      }
+    }
+    NSString* text = [[lines componentsJoinedByString:@"\n"]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    const NSUInteger cap = 20000;
+    *truncated = NO;
+    if (text.length > cap) {
+      NSRange r = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, cap)];
+      if (NSMaxRange(r) > cap) r.length = cap - r.location;   // a cluster straddling the cap is dropped
+      text = [[text substringToIndex:NSMaxRange(r)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+      *truncated = YES;
+    }
+    return text;
+  }
+
+  void Finish(Outcome outcome, NSString* text, BOOL truncated) {
+    if (done_) return;
+    done_ = true;
+    CefRefPtr<BRPageTextJob> keep(this);
+    // Drop everything that could keep CEF objects alive through a pending timer or block.
+    registration_ = nullptr;   // removes the observer
+    // getDocument sent but its answer never came (timeout): switch the DOM agent off again, or the
+    // renderer keeps tracking this page's DOM until navigation. Commands run in order, so this
+    // follows the pending getDocument. Not needed when the tab is closing or crashed.
+    if (browser_ && doc_id_ != 0 && !got_result_ && !cancelled_) {
+      browser_->GetHost()->ExecuteDevToolsMethod(0, "DOM.disable", nullptr);
+    }
+    browser_ = nullptr;
+    frame_id_ = CefString();
+    frame_url_ = CefString();
+    BRTab* tab = tab_;
+    if (on_done_) on_done_(this);
+    on_done_ = nullptr;
+    BRPageText* result = nil;
+    if (outcome != kNil && (outcome != kText || tab)) {
+      result = [[BRPageText alloc] initWithText:(outcome == kText ? text : @"")
+                                          title:tab.title ?: @""
+                                      truncated:truncated
+                               hasSensitiveForm:outcome == kSensitive
+                                    checkFailed:outcome == kCheckFailed];
+    }
+    void (^completion)(BRPageText*) = completion_;
+    completion_ = nil;
+    if ([NSThread isMainThread]) {
+      completion(result);
+    } else {
+      dispatch_async(dispatch_get_main_queue(), ^{ completion(result); });
+    }
+  }
+
+  __weak BRTab* tab_;
+  void (^completion_)(BRPageText*);
+  std::function<void(BRPageTextJob*)> on_done_;
+  CefRefPtr<CefBrowser> browser_;
+  CefRefPtr<CefRegistration> registration_;
+  CefString frame_id_, frame_url_;
+  int doc_id_ = 0;
+  int stage_ = 0;   // 0 = checking forms, 1 = reading text
+  bool got_result_ = false;
+  bool cancelled_ = false;
+  bool done_ = false;
+  IMPLEMENT_REFCOUNTING(BRPageTextJob);
+  DISALLOW_COPY_AND_ASSIGN(BRPageTextJob);
+};
+
 // Client holds the tab weakly. The engine registry keeps the tab alive until OnBeforeClose.
 class BRClient : public CefClient,
                  public CefLifeSpanHandler,
@@ -197,6 +492,11 @@ class BRClient : public CefClient,
     } else if (AIExplainText(params) != nil) {
       AddAIItem(model, MENU_ID_USER_FIRST + 1, "AI Explain");
     }
+    // Summarize: anywhere on an http(s) page outside editable fields, after a separator at the end.
+    if (AISummaryOffered(params)) {
+      if (model->GetCount() > 0) model->AddSeparator();
+      model->AddItem(MENU_ID_USER_FIRST + 2, "AI Summarize Page");
+    }
   }
 
   bool OnContextMenuCommand(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
@@ -216,6 +516,14 @@ class BRClient : public CefClient,
                         @selector(tab:requestsAIExplanationOfText:atPoint:),
                         ^(id<BRTabDelegate> d, BRTab* t, NSString* text, NSPoint p) {
                           [d tab:t requestsAIExplanationOfText:text atPoint:p];
+                        });
+      return true;
+    }
+    if (command_id == MENU_ID_USER_FIRST + 2) {
+      if (!AISummaryOffered(params)) return true;
+      DispatchAIRequest(browser, params, @"", @selector(tab:requestsAISummaryAtPoint:),
+                        ^(id<BRTabDelegate> d, BRTab* t, NSString*, NSPoint p) {
+                          [d tab:t requestsAISummaryAtPoint:p];
                         });
       return true;
     }
@@ -386,6 +694,14 @@ class BRClient : public CefClient,
     });
   }
 
+  // AI Summarize Page: not in an editable field, and the page is http(s) (never about:, file:,
+  // chrome:, devtools:).
+  static bool AISummaryOffered(CefRefPtr<CefContextMenuParams> params) {
+    if ((params->GetTypeFlags() & CM_TYPEFLAG_EDITABLE) || params->IsEditable()) return false;
+    NSString* url = [Str(params->GetPageUrl()) lowercaseString];
+    return [url hasPrefix:@"http://"] || [url hasPrefix:@"https://"];
+  }
+
   // Trimmed selection when it qualifies for AI Explain (6+ words, <= 1000 chars), else nil.
   static NSString* AIExplainText(CefRefPtr<CefContextMenuParams> params) {
     if (!(params->GetTypeFlags() & CM_TYPEFLAG_SELECTION)) return nil;
@@ -460,6 +776,7 @@ class BRClient : public CefClient,
   BOOL _closeAfterDialog;  // close requested while a (navigation) beforeunload dialog was up
   NSURL *_initialURL;
   NSMutableArray<void (^)(void)> *_queued;
+  std::vector<CefRefPtr<BRPageTextJob>> _pageTextJobs;  // in flight; cancelled on close/crash
 }
 
 - (NSView *)view { return _hostView; }
@@ -504,6 +821,7 @@ class BRClient : public CefClient,
   CefRefPtr<BRClient> client(new BRClient(self));
   if (!CefBrowserHost::CreateBrowser(info, client, url, settings, nullptr, nullptr)) {
     _state = BRTabStateNotCreated;  // still closable; close fires tabDidClose:
+    [self br_cancelPageTextJobs];
     NSLog(@"BRTab: error: CefBrowserHost::CreateBrowser failed for %@", _initialURL);
   }
 }
@@ -518,6 +836,7 @@ class BRClient : public CefClient,
     _state = BRTabStateClosing;
     [self br_closeBrowserNow];
     [_queued removeAllObjects];
+    [self br_cancelPageTextJobs];
     return;
   }
   _state = BRTabStateCreated;
@@ -527,6 +846,7 @@ class BRClient : public CefClient,
 }
 
 - (void)br_beforeClose {
+  [self br_cancelPageTextJobs];
   _browser = nullptr;
   [self finishClose];
 }
@@ -536,6 +856,7 @@ class BRClient : public CefClient,
   if (_state == BRTabStateClosed) return;
   _state = BRTabStateClosed;
   [_queued removeAllObjects];
+  [self br_cancelPageTextJobs];
   _hostView.tab = nil;
   id<BRTabDelegate> d = _delegate;
   if ([d respondsToSelector:@selector(tabDidClose:)]) [d tabDidClose:self];
@@ -566,6 +887,7 @@ class BRClient : public CefClient,
     return;
   }
   [_queued removeAllObjects];  // only the latest navigation matters
+  [self br_cancelPageTextJobs];  // queued or running reads belong to the old page
   NSString *s = url.absoluteString;
   [self whenReady:^(CefRefPtr<CefBrowser> b) {
     b->GetMainFrame()->LoadURL(CefString(s.UTF8String));
@@ -590,6 +912,7 @@ class BRClient : public CefClient,
 
 - (void)close {
   _closeRequested = YES;
+  [self br_cancelPageTextJobs];
   switch (_state) {
     case BRTabStateNotCreated:
       [self finishClose];
@@ -607,6 +930,39 @@ class BRClient : public CefClient,
     default:  // Creating: closed in br_afterCreated. Closed: nothing to do.
       break;
   }
+}
+
+#pragma mark - Page text
+
+- (void)br_cancelPageTextJobs {
+  auto jobs = _pageTextJobs;   // Cancel() removes entries from the live vector
+  for (auto& j : jobs) j->Cancel();
+}
+
+- (void)readablePageTextWithCompletion:(void (^)(BRPageText *_Nullable))completion {
+  // Always answered asynchronously, once, on the main thread.
+  __block BOOL called = NO;
+  void (^reply)(BRPageText *) = ^(BRPageText *r) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (called) return;
+      called = YES;
+      completion(r);
+    });
+  };
+  if (_closeRequested || _state == BRTabStateClosed) { reply(nil); return; }
+  __weak BRTab *weakSelf = self;
+  CefRefPtr<BRPageTextJob> job(new BRPageTextJob(self, reply, [weakSelf](BRPageTextJob *j) {
+    BRTab *s = weakSelf;
+    if (!s) return;
+    auto &v = s->_pageTextJobs;
+    for (auto it = v.begin(); it != v.end(); ++it) {
+      if (it->get() == j) { v.erase(it); break; }
+    }
+  }));
+  _pageTextJobs.push_back(job);
+  [self whenReady:^(CefRefPtr<CefBrowser> b) { job->Start(b); }];
+  // whenReady drops the action when the tab is already going away: make sure we still answer.
+  if (_closeRequested) [self br_cancelPageTextJobs];
 }
 
 // DevTools is closed in BRClient::DoClose, once the close is really proceeding (not on "Stay").
@@ -643,6 +999,7 @@ class BRClient : public CefClient,
 - (void)br_setDevToolsWindow:(NSWindow *)window { _devToolsWindow = window; }
 
 - (void)br_renderProcessTerminated:(BRTerminationStatus)status {
+  [self br_cancelPageTextJobs];
   if (_state == BRTabStateClosed) return;
   id<BRTabDelegate> d = _delegate;
   BOOL wasLoading = self.isLoading;
