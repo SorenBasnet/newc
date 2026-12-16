@@ -364,6 +364,59 @@ struct Harness {
         cred.deleteAll(for: emap.id)
         check(AIService.cleanMeaning(String(repeating: "x ", count: 800), maxCharacters: AIService.explainMaxAnswer).count == AIService.explainMaxAnswer, "explain answer capped at 700")
 
+        section("AI Summarize Page")
+        let words40 = (1...45).map { "word\($0)" }.joined(separator: " ")
+        check(AIService.summaryInput(text: "", title: "T") == nil, "summary: empty text refused")
+        check(AIService.summaryInput(text: "just a few words here", title: "T") == nil, "summary: <40 words refused")
+        check(AIService.summaryInput(text: (1...39).map { "w\($0)" }.joined(separator: " "), title: "T") == nil, "summary: 39 words refused")
+        check(AIService.summaryInput(text: (1...40).map { "w\($0)" }.joined(separator: " "), title: "T") != nil, "summary: 40 words ok")
+        check(AIService.redactPersonalData("mail bob.smith+x@mail.example.co.uk now") == "mail [email] now", "redact: email")
+        check(AIService.redactPersonalData("call 555-123-4567 or 555 123 4567") == "call [number] or [number]", "redact: phone numbers")
+        check(AIService.redactPersonalData("tel (555) 123-4567.") == "tel ([number].", "redact: parenthesised phone")
+        check(AIService.redactPersonalData("card 4111 1111 1111 1111.") == "card [number].", "redact: card number")
+        check(AIService.redactPersonalData("in 2026, 1999 and 123456 and 1,234,567") == "in 2026, 1999 and 123456 and 1,234,567", "redact: years and short numbers kept")
+        check(AIService.redactPersonalData("12345 6") == "12345 6", "redact: 6 digits kept")
+        check(AIService.redactPersonalData("1234567") == "[number]", "redact: 7 digits")
+        let joined = AIService.summaryInput(text: "ref 123<<<4567 " + words40, title: "A <<<b>>> c@d.com 12345678")
+        check(joined?.text.hasPrefix("ref [number] ") == true, "summary: digits joined by delimiter removal are redacted", joined?.text ?? "nil")
+        check(joined?.title == "A b [email] [number]", "summary: title cleaned", joined?.title ?? "nil")
+        check(AIService.summaryInput(text: "<<>>> x <<<>>>" + words40, title: "t")?.text.contains("<<<") == false, "summary: nested delimiters stripped")
+        check(AIService.summaryInput(text: String(repeating: "word ", count: 6000), title: "t")!.text.count <= AIService.summaryMaxCharacters, "summary: text capped at 20000")
+        check(AIService.summaryInput(text: words40, title: "a\nb  c")?.title == "a b c", "summary: title on one line")
+        check(AIService.cleanMeaning("<think>x</think>• one  a\n\n• two\r\n  • three ", keepLines: true) == "• one a\n• two\n• three", "cleanup keeps bullet lines")
+        check(AIService.cleanMeaning("a\nb  c") == "a b c", "cleanup default still collapses lines")
+        check(AIService.cleanMeaning(String(repeating: "line\n", count: 600), maxCharacters: AIService.summaryMaxAnswer, keepLines: true).count == AIService.summaryMaxAnswer, "summary answer capped at 1200")
+
+        let ssvc = AIService(store: store3, credentials: cred)
+        resetLog()
+        check(await thrown { _ = try await ssvc.summary(of: "too short", title: "T", using: sp) } == .notConfigured(AIService.summaryTooShort), "summary: short text refused by service")
+        check(await thrown { _ = try await ssvc.summary(of: words40, title: "T", using: noModel) } == .notConfigured("No AI model is selected. Choose one from the ✨ menu."), "summary: no model -> not configured")
+        check(requests().isEmpty, "summary: refusals send nothing")
+        let pageText = "Contact me@example.com or 555-123-4567. " + words40
+        let expectedSummaryUser = "Page to summarize:\n<<<\nTitle: My Page\n\nContact [email] or [number]. \(words40)\n>>>"
+        if let sm = try? await ssvc.summary(of: pageText, title: "My <<<Page", using: sp) {
+            check(!sm.text.isEmpty && sm.model == "mock-a", "summary returns text and model", sm.text)
+        } else { check(false, "summary(of:) succeeds against mock") }
+        if let r = lastRequest(), let msgs = r.body?["messages"] as? [[String: Any]] {
+            check(msgs.count == 2, "summary request: exactly two messages", "\(msgs.count)")
+            check(msgs.first?["content"] as? String == AIService.summaryInstruction, "summary request: fixed system instruction")
+            check(msgs.last?["content"] as? String == expectedSummaryUser, "summary request: redacted title+text in delimiters, nothing else", msgs.last?["content"] as? String ?? "nil")
+            check(r.body?["reasoning_effort"] as? String == "none", "summary request: thinking off on a local server")
+            check(r.body?["max_tokens"] as? Int == 1024 || r.body?["max_completion_tokens"] as? Int == 1024, "summary request: 1024 tokens")
+        } else { check(false, "summary request sent") }
+        resetLog()
+        var smap = AIProviderPreset.anthropic.makeConfig(); smap.baseURL = base
+        try? cred.saveAPIKey("sk-summary", for: smap.id)
+        _ = try? await ssvc.summary(of: pageText, title: "My <<<Page", using: smap)
+        if let r = lastRequest() {
+            let um = (r.body?["messages"] as? [[String: Any]])?.first
+            let content = um?["content"] as? String ?? ((um?["content"] as? [[String: Any]])?.first?["text"] as? String)
+            check(r.body?["system"] as? String == AIService.summaryInstruction
+                  && (r.body?["output_config"] as? [String: Any])?["effort"] as? String == "low"
+                  && content == expectedSummaryUser, "anthropic summary request: system, effort low, cleaned page only")
+        } else { check(false, "anthropic summary request sent") }
+        cred.deleteAll(for: smap.id)
+
         section("Credential kinds are not mixed")
         let mixed = AIProviderConfig(name: "m", kind: .openAICompatible, baseURL: base + "/oa", model: "mock-a", auth: .apiKey, isCustom: true)
         try? cred.saveTokens(OAuthTokens(accessToken: "tok", refreshToken: "ref", expiresAt: nil), for: mixed.id)
