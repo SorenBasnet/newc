@@ -66,6 +66,11 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         AIMeaningPopover.show(word: text, at: point, in: tab.view)
     }
 
+    func tab(_ tab: BRTab, requestsAIExplanationOfText text: String, at point: NSPoint) {
+        guard tab === active?.tab else { return }
+        AIMeaningPopover.show(word: text, mode: .explanation, at: point, in: tab.view)
+    }
+
     private static func barButton(_ symbol: String, _ label: String) -> NSButton {
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         let b = NSButton(image: image ?? NSImage(), target: nil, action: nil)

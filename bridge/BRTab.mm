@@ -191,12 +191,11 @@ class BRClient : public CefClient,
                            CefRefPtr<CefMenuModel> model) override {
     CEF_REQUIRE_UI_THREAD();
     if (![BREngine offersAIMeaning]) return;
-    if (AIMeaningText(params) == nil) return;
-    int copy = model->GetIndexOf(MENU_ID_COPY);
-    if (copy >= 0) {
-      model->InsertItemAt(static_cast<size_t>(copy) + 1, MENU_ID_USER_FIRST, "AI Meaning");
-    } else {
-      model->AddItem(MENU_ID_USER_FIRST, "AI Meaning");
+    // Meaning (1-5 words) and Explain (6+ words) never both qualify for the same selection.
+    if (AIMeaningText(params) != nil) {
+      AddAIItem(model, MENU_ID_USER_FIRST, "AI Meaning");
+    } else if (AIExplainText(params) != nil) {
+      AddAIItem(model, MENU_ID_USER_FIRST + 1, "AI Explain");
     }
   }
 
@@ -204,30 +203,23 @@ class BRClient : public CefClient,
                             CefRefPtr<CefContextMenuParams> params, int command_id,
                             EventFlags) override {
     CEF_REQUIRE_UI_THREAD();
-    if (command_id != MENU_ID_USER_FIRST) return false;
-    BRTab* tab = tab_;
-    NSString* text = AIMeaningText(params);
-    if (!tab || !text) return true;
-    id<BRTabDelegate> d = tab.delegate;
-    if (![d respondsToSelector:@selector(tab:requestsAIMeaningOfText:atPoint:)]) return true;
-    // CEF x/y are DIPs from the browser view's top-left; convert to tab.view (AppKit).
-    NSPoint point = NSZeroPoint;
-    NSView* child = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
-    NSView* host = tab.view;
-    if (child && host) {
-      CGFloat y = child.isFlipped ? params->GetYCoord() : child.bounds.size.height - params->GetYCoord();
-      point = [host convertPoint:NSMakePoint(params->GetXCoord(), y) fromView:child];
+    if (command_id == MENU_ID_USER_FIRST) {
+      DispatchAIRequest(browser, params, AIMeaningText(params),
+                        @selector(tab:requestsAIMeaningOfText:atPoint:),
+                        ^(id<BRTabDelegate> d, BRTab* t, NSString* text, NSPoint p) {
+                          [d tab:t requestsAIMeaningOfText:text atPoint:p];
+                        });
+      return true;
     }
-    // Deferred so the NSMenu tracking loop unwinds before a transient popover opens.
-    __weak BRTab* weakTab = tab;
-    dispatch_async(dispatch_get_main_queue(), ^{
-      BRTab* t = weakTab;
-      id<BRTabDelegate> del = t.delegate;
-      if (t && [del respondsToSelector:@selector(tab:requestsAIMeaningOfText:atPoint:)]) {
-        [del tab:t requestsAIMeaningOfText:text atPoint:point];
-      }
-    });
-    return true;
+    if (command_id == MENU_ID_USER_FIRST + 1) {
+      DispatchAIRequest(browser, params, AIExplainText(params),
+                        @selector(tab:requestsAIExplanationOfText:atPoint:),
+                        ^(id<BRTabDelegate> d, BRTab* t, NSString* text, NSPoint p) {
+                          [d tab:t requestsAIExplanationOfText:text atPoint:p];
+                        });
+      return true;
+    }
+    return false;
   }
 
   // CefRequestHandler: renderer crashed or was killed.
@@ -361,6 +353,65 @@ class BRClient : public CefClient,
   }
 
  private:
+  static void AddAIItem(CefRefPtr<CefMenuModel> model, int id, const char* title) {
+    int copy = model->GetIndexOf(MENU_ID_COPY);
+    if (copy >= 0) {
+      model->InsertItemAt(static_cast<size_t>(copy) + 1, id, title);
+    } else {
+      model->AddItem(id, title);
+    }
+  }
+
+  // Calls |sel| (tab:requests...OfText:atPoint:) on the delegate once the menu has closed.
+  void DispatchAIRequest(CefRefPtr<CefBrowser> browser, CefRefPtr<CefContextMenuParams> params,
+                         NSString* text, SEL sel,
+                         void (^deliver)(id<BRTabDelegate>, BRTab*, NSString*, NSPoint)) {
+    BRTab* tab = tab_;
+    if (!tab || !text) return;
+    if (![tab.delegate respondsToSelector:sel]) return;
+    // CEF x/y are DIPs from the browser view's top-left; convert to tab.view (AppKit).
+    NSPoint point = NSZeroPoint;
+    NSView* child = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
+    NSView* host = tab.view;
+    if (child && host) {
+      CGFloat y = child.isFlipped ? params->GetYCoord() : child.bounds.size.height - params->GetYCoord();
+      point = [host convertPoint:NSMakePoint(params->GetXCoord(), y) fromView:child];
+    }
+    // Deferred so the NSMenu tracking loop unwinds before a transient popover opens.
+    __weak BRTab* weakTab = tab;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      BRTab* t = weakTab;
+      id<BRTabDelegate> del = t.delegate;
+      if (t && [del respondsToSelector:sel]) deliver(del, t, text, point);
+    });
+  }
+
+  // Trimmed selection when it qualifies for AI Explain (6+ words, <= 1000 chars), else nil.
+  static NSString* AIExplainText(CefRefPtr<CefContextMenuParams> params) {
+    if (!(params->GetTypeFlags() & CM_TYPEFLAG_SELECTION)) return nil;
+    if ((params->GetTypeFlags() & CM_TYPEFLAG_EDITABLE) || params->IsEditable()) return nil;
+    NSString* text = [Str(params->GetSelectionText())
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (text.length < 1 || text.length > 1000) return nil;
+    if ([text rangeOfString:@"@"].location != NSNotFound) return nil;   // emails
+    // 7+ digits in a row, ignoring spaces, dashes, dots and parentheses (card/phone/account numbers).
+    NSCharacterSet* decimals = NSCharacterSet.decimalDigitCharacterSet;
+    NSUInteger run = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+      unichar c = [text characterAtIndex:i];
+      if ([decimals characterIsMember:c]) {
+        if (++run >= 7) return nil;
+      } else if (!(c == ' ' || c == '-' || c == '.' || c == '(' || c == ')')) {
+        run = 0;
+      }
+    }
+    NSUInteger words = 0;
+    for (NSString* w in [text componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+      if (w.length) words++;
+    }
+    return words >= 6 ? text : nil;
+  }
+
   // Trimmed selection when it qualifies for AI Meaning, else nil.
   static NSString* AIMeaningText(CefRefPtr<CefContextMenuParams> params) {
     if (!(params->GetTypeFlags() & CM_TYPEFLAG_SELECTION)) return nil;
