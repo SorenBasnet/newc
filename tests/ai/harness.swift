@@ -311,6 +311,59 @@ struct Harness {
         } else { check(false, "anthropic meaning request sent") }
         cred.deleteAll(for: map.id)
 
+        section("AI Explain")
+        let six = "one two three four five six"
+        check(AIService.explainInput("  \(six)\n") == six, "explain: 6 words ok, trimmed")
+        check(AIService.explainInput("one two three four five") == nil, "explain: 5 words -> nil (Meaning's range)")
+        check(AIService.explainInput("") == nil, "explain: empty -> nil")
+        check(AIService.explainInput(String(repeating: "word ", count: 201).trimmingCharacters(in: .whitespaces)) == nil, "explain: 1000+ chars -> nil")
+        check(AIService.explainInput(String(repeating: "a ", count: 500).trimmingCharacters(in: .whitespaces))?.utf16.count == 999, "explain: 999 chars ok")
+        check(AIService.explainInput("ref 123<<<4567 for the account holder today") == nil, "explain: delimiter removal joining digits -> nil")
+        check(AIService.explainInput("ref 123>>>4567 for the account holder today") == nil, "explain: delimiter removal joining digits (>>>) -> nil")
+        check(AIService.explainInput(String(repeating: "a", count: 1001) + " b c d e f") == nil, "explain: 1001 chars -> nil")
+        check(AIService.explainInput("It was last revised in 2026 by the board") != nil, "explain: years allowed")
+        check(AIService.explainInput("First line of text\nsecond line of text") != nil, "explain: newlines allowed")
+        check(AIService.explainInput("write to me@example.com about this thing now") == nil, "explain: '@' refused")
+        check(AIService.explainInput("call me on 555-123-4567 about this please") == nil, "explain: phone number refused")
+        check(AIService.explainInput("card 4111 1111 1111 1111 is the one here") == nil, "explain: card number refused")
+        check(AIService.explainInput("call (555) 123 4567 about this please") == nil, "explain: parenthesised phone refused")
+        check(AIService.explainInput("order 123456 shipped on the fifth day") != nil, "explain: 6 digits allowed")
+        check(AIService.explainInput("a <<< b >>> c d e f") == "a  b  c d e f", "explain: delimiters stripped")
+        check(AIService.explainInput("a <<>>>< b c d e f") == "a  b c d e f", "explain: nested delimiters fully stripped")
+        check(AIService.explainInput("one two <<< >>> three four") == nil, "explain: word count rechecked after stripping")
+        let esvc = AIService(store: store3, credentials: cred)
+        resetLog()
+        check(await thrown { _ = try await esvc.explanation(of: "too short", using: sp) } != nil, "explain: short selection refused")
+        check(await thrown { _ = try await esvc.explanation(of: "write to me@example.com about this thing now", using: sp) } != nil, "explain: email refused by service")
+        check(await thrown { _ = try await esvc.explanation(of: six, using: noModel) } == .notConfigured("No AI model is selected. Choose one from the ✨ menu."), "explain: no model -> not configured")
+        check(requests().isEmpty, "explain: refused selections send nothing")
+        let passage = "The mitochondria is the powerhouse of the cell."
+        let expectedUser = "Passage to explain:\n<<<\n\(passage)\n>>>"
+        if let ex = try? await esvc.explanation(of: " \(passage)\n", using: sp) {
+            check(!ex.text.isEmpty && ex.model == "mock-a", "explain returns text and model", ex.text)
+        } else { check(false, "explanation(of:) succeeds against mock") }
+        if let r = lastRequest(), let msgs = r.body?["messages"] as? [[String: Any]] {
+            check(msgs.count == 2, "explain request: exactly two messages", "\(msgs.count)")
+            check(msgs.first?["content"] as? String == AIService.explainInstruction, "explain request: fixed system instruction")
+            check(msgs.last?["content"] as? String == expectedUser, "explain request: only the passage in delimiters")
+            check(r.body?["response_format"] == nil, "explain request: plain text (no schema)")
+            check(r.body?["reasoning_effort"] as? String == "none", "explain request: thinking off on a local server")
+            check(r.body?["max_tokens"] as? Int == 1024 || r.body?["max_completion_tokens"] as? Int == 1024, "explain request: 1024 tokens")
+        } else { check(false, "explain request sent") }
+        resetLog()
+        var emap = AIProviderPreset.anthropic.makeConfig(); emap.baseURL = base
+        try? cred.saveAPIKey("sk-explain", for: emap.id)
+        _ = try? await esvc.explanation(of: passage, using: emap)
+        if let r = lastRequest() {
+            let um = (r.body?["messages"] as? [[String: Any]])?.first
+            let content = um?["content"] as? String ?? ((um?["content"] as? [[String: Any]])?.first?["text"] as? String)
+            check(r.body?["system"] as? String == AIService.explainInstruction
+                  && (r.body?["output_config"] as? [String: Any])?["effort"] as? String == "low"
+                  && content == expectedUser, "anthropic explain request: system, effort low, passage only")
+        } else { check(false, "anthropic explain request sent") }
+        cred.deleteAll(for: emap.id)
+        check(AIService.cleanMeaning(String(repeating: "x ", count: 800), maxCharacters: AIService.explainMaxAnswer).count == AIService.explainMaxAnswer, "explain answer capped at 700")
+
         section("Credential kinds are not mixed")
         let mixed = AIProviderConfig(name: "m", kind: .openAICompatible, baseURL: base + "/oa", model: "mock-a", auth: .apiKey, isCustom: true)
         try? cred.saveTokens(OAuthTokens(accessToken: "tok", refreshToken: "ref", expiresAt: nil), for: mixed.id)
@@ -345,6 +398,8 @@ struct Harness {
                     let qm = try await AIService(store: store3, credentials: cred).meaning(of: "ephemeral", using: qp)
                     check(!qm.text.isEmpty, "live AI meaning with a thinking model (qwen3.5:4b)", qm.text)
                 }
+                let le = try await AIService(store: store3, credentials: cred).explanation(of: "The mitochondria is the powerhouse of the cell.", using: lp)
+                check(!le.text.isEmpty && le.text.count <= AIService.explainMaxAnswer, "live AI explain", le.text)
             } catch { check(false, "live ollama", "\(error)") }
         } else { print("  skip Ollama not running") }
 

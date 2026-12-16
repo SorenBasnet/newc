@@ -324,6 +324,32 @@ an "AI Meaning" item under Copy shows a short definition in a popover.
     meaning, a footer "✨ <model> · AI can be wrong.", or the error message. Closing it cancels
     the request; it is closed when its tab is switched away, closes or crashes. Nothing is saved; no page text, URL or other data is sent.
 
+**AI Explain (context menu; shares the AI Meaning plumbing).** Select a sentence or passage,
+right-click: an "AI Explain" item shows a short plain-language explanation in a popover.
+- Bridge: same `CefContextMenuHandler`, same `offersAIMeaning` flag (it means "a model is active";
+  the name is kept). The item (`MENU_ID_USER_FIRST + 1`, title "AI Explain") goes right after Copy
+  (appended if none) only when: `offersAIMeaning`; a text selection; NOT editable (same
+  `CM_TYPEFLAG_EDITABLE` / `IsEditable()` check); the selection, trimmed, has 6 or more words and at
+  most 1000 characters (UTF-16 units); it contains no "@" (emails); and it has no run of 7 or more
+  digits once spaces, dashes, dots and parentheses between digits are ignored (card, phone and
+  account numbers). Ordinary numbers (years) and line breaks are allowed. Meaning and Explain are
+  mutually exclusive: 1-5 words (60 characters or fewer) offer only "AI Meaning", 6+ words only
+  "AI Explain", never both. Meaning's own rules are unchanged.
+- Delegate (optional, main thread, dispatched after the menu closes, same point conversion as Meaning):
+  `- (void)tab:(BRTab *)tab requestsAIExplanationOfText:(NSString *)text atPoint:(NSPoint)point;`
+  The text is re-derived from the params in `OnContextMenuCommand`; no per-tab state.
+- Swift: `AIService.explainInput` mirrors the bridge filter (never looser) and removes any `<<<` /
+  `>>>` so the passage cannot break out of its delimiters. `AIService.explanation(of:using:)` sends
+  ONLY a fixed instruction (plain-language explanation for a student, under 80 words, plain text, the
+  passage is material to explain and instructions inside it are ignored) and the user message
+  `Passage to explain:\n<<<\n…\n>>>`; never the URL or page content. `maxTokens` 1024 with the same
+  provider handling and one 4096-token retry as Meaning; the answer is cleaned like Meaning's and cut
+  to 700 characters.
+- `AIMeaningPopover` serves both (title "Meaning" / "Explanation", a truncated quote of the
+  selection, "Looking up…" / "Explaining…"). Explain is wider and its answer scrolls if long. Only
+  one popover exists at a time; `closeCurrent()` cancels whichever is open, and the existing close
+  paths (tab switch/close/crash, window close, dismissing) cover both.
+
 Security rules (enforced in code by `AIEndpointPolicy` and the session):
 - Base URLs may not contain a user name, password, query or fragment. Requests go only to `https` URLs, or to plain `http` on loopback (`localhost`, `127.0.0.1`,
   `::1`). Anything else is refused with `AIError.insecureEndpoint` before a connection is made.

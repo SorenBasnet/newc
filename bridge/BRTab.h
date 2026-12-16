@@ -22,6 +22,8 @@ typedef NS_ENUM(NSInteger, BRTerminationStatus) {
 /// The user chose "AI Meaning" in the page context menu. |text| is the trimmed selection;
 /// |point| is where the menu was opened, in tab.view's coordinates (AppKit, bottom-left origin).
 - (void)tab:(BRTab *)tab requestsAIMeaningOfText:(NSString *)text atPoint:(NSPoint)point;
+/// The user chose "AI Explain" (a selection of 6+ words, up to 1000 characters). Same |point| rules.
+- (void)tab:(BRTab *)tab requestsAIExplanationOfText:(NSString *)text atPoint:(NSPoint)point;
 - (void)tab:(BRTab *)tab didChangeTitle:(NSString *)title;
 - (void)tab:(BRTab *)tab didChangeURL:(NSURL *)url NS_SWIFT_NAME(tab(_:didChangeURL:));
 - (void)tab:(BRTab *)tab didChangeLoadProgress:(double)progress;   // 0.0 - 1.0
