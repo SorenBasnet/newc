@@ -33,7 +33,14 @@ set(HELPER_SRCS helper/process_helper_mac.cc)
 # --- Main app (Swift) ----------------------------------------------------
 set(EXECUTABLE_NAME "${NEWC_TARGET}")
 set(PRODUCT_NAME "${NEWC_TARGET}")
-add_executable(${NEWC_TARGET} MACOSX_BUNDLE app/main.swift app/AppDelegate.swift app/BrowserWindowController.swift app/AddressBar.swift app/MainMenu.swift app/TabItem.swift app/CrashView.swift app/TabStripView.swift app/HistoryStore.swift app/HistoryWindowController.swift app/FindBar.swift app/Preferences.swift app/SettingsWindowController.swift app/DownloadManager.swift app/DownloadsWindowController.swift app/PermissionStore.swift app/PermissionPrompt.swift app/AI/AIProvider.swift app/AI/AIClient.swift app/AI/AnthropicClient.swift app/AI/OpenAICompatibleClient.swift app/AI/AICredentialStore.swift app/AI/AIProviderStore.swift app/AI/AIService.swift app/AI/OAuthSignIn.swift app/AI/AISettingsPane.swift app/AI/AIModelMenuButton.swift app/AI/AIMeaningPopover.swift)
+# AI Simplified View instruction layer: Swift sources + read-only contract resources
+# (copied into Contents/Resources/SimplifiedViewContract by the newc_contract stamp target below).
+set(NEWC_AI_CONTRACT_SWIFT app/AI/SimplifiedView/PageOutline.swift app/AI/SimplifiedView/LayoutPlan.swift
+  app/AI/SimplifiedView/LayoutPlanValidator.swift app/AI/SimplifiedView/SimplifiedContract.swift
+  app/AI/SimplifiedView/SimplifiedViewPlanner.swift)
+set(NEWC_CONTRACT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/app/AI/SimplifiedView/Contract")
+file(GLOB_RECURSE NEWC_CONTRACT_FILES CONFIGURE_DEPENDS ${NEWC_CONTRACT_DIR}/*)
+add_executable(${NEWC_TARGET} MACOSX_BUNDLE app/main.swift app/AppDelegate.swift app/BrowserWindowController.swift app/AddressBar.swift app/MainMenu.swift app/TabItem.swift app/CrashView.swift app/TabStripView.swift app/HistoryStore.swift app/HistoryWindowController.swift app/FindBar.swift app/Preferences.swift app/SettingsWindowController.swift app/DownloadManager.swift app/DownloadsWindowController.swift app/PermissionStore.swift app/PermissionPrompt.swift app/AI/AIProvider.swift app/AI/AIClient.swift app/AI/AnthropicClient.swift app/AI/OpenAICompatibleClient.swift app/AI/AICredentialStore.swift app/AI/AIProviderStore.swift app/AI/AIService.swift app/AI/OAuthSignIn.swift app/AI/AISettingsPane.swift app/AI/AIModelMenuButton.swift app/AI/AIMeaningPopover.swift ${NEWC_AI_CONTRACT_SWIFT})
 # Not SET_EXECUTABLE_TARGET_PROPERTIES: CEF's C++ compiler flags are not valid for swiftc.
 target_compile_options(${NEWC_TARGET} PRIVATE
   "SHELL:-import-objc-header ${CMAKE_CURRENT_SOURCE_DIR}/bridge/newc-Bridging-Header.h")
@@ -99,6 +106,17 @@ foreach(_suffix_list ${CEF_HELPER_APP_SUFFIXES})
 endforeach()
 add_custom_target(newc_helpers DEPENDS ${_helper_stamps})
 add_dependencies(${NEWC_TARGET} newc_helpers)
+# The AI contract resources (read-only text files; version checked by SimplifiedContract.load).
+# Stamp + custom target (like the helper stamps): editing a contract file re-copies it without a relink.
+set(_contract_stamp "${CMAKE_CURRENT_BINARY_DIR}/contract.bundled.stamp")
+add_custom_command(OUTPUT ${_contract_stamp}
+  COMMAND ${CMAKE_COMMAND} -E rm -rf "${NEWC_APP}/Contents/Resources/SimplifiedViewContract"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${NEWC_CONTRACT_DIR}" "${NEWC_APP}/Contents/Resources/SimplifiedViewContract"
+  COMMAND ${CMAKE_COMMAND} -E touch ${_contract_stamp}
+  DEPENDS ${NEWC_CONTRACT_FILES}
+  VERBATIM)
+add_custom_target(newc_contract DEPENDS ${_contract_stamp})
+add_dependencies(${NEWC_TARGET} newc_contract)
 # swiftc leaves a dependency file next to the binary; it would break codesigning.
 add_custom_command(TARGET ${NEWC_TARGET} POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E rm -f "${NEWC_APP}/Contents/MacOS/${NEWC_TARGET}.d"
