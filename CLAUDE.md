@@ -3,8 +3,9 @@
 ## Stack
 - **Engine:** CEF (Chromium Embedded Framework), **Alloy style**, windowed rendering, prebuilt binaries.
 - **CEF branch:** LTS **7871** (Chromium 150), macOS arm64 Standard Distribution.
-  Chosen because newer branches need Xcode 27, which this machine's macOS 15.6.1 can't run.
-  Change only together with the Xcode version below.
+  LTS: supported until Apr 13, 2027; next LTS is 8195 (Chromium 160). Xcode 27 is needed only to
+  compile CEF itself, not to build newc against the prebuilt distribution (branches 8078+ still
+  accept the 26.x SDK; untested here). Stay on Xcode ≤ 26.3: 26.4.1+ needs macOS Tahoe.
 - **UI:** Swift + AppKit, talking to CEF through a thin Objective-C++ bridge.
 - **Machine:** macOS 15.6.1, Apple Silicon. **Xcode 26** (full app, not just Command Line Tools).
 - **Build tools:** CMake + Ninja (Homebrew), xcodebuild.
@@ -53,6 +54,16 @@ the diff → you build and click through the app → main session commits and me
 Coders: `@systems-dev` for bridge/, CMake and native code; `@frontend-dev` for app/ Swift UI;
 `@programmer` for small mixed tasks. `@cef-expert` answers CEF questions (read-only).
 Independent tasks may run in parallel when they touch disjoint files.
+
+**Performance division** (goal: as little RAM/CPU as possible without losing any capability):
+- `@perf-inspector` runs on EVERY task, after `@reviewer` and before the commit. It is
+  read-only and normally answers "No action". Only real, measurable regressions or clearly
+  safe wins are fixed; never trade features, security or correctness for memory.
+- `@perf-researcher` measures and researches (read-only); `@perf-engineer` implements ONE
+  approved change at a time, measures before/after, and reverts it if there is no clear gain.
+- Baseline numbers and every kept change (with its measured effect and how to undo it) live
+  in docs/performance.md. Measure with `scripts/measure_memory.sh`.
+- Doing nothing is the right result when nothing is improvable. Don't force changes.
 
 ## Known gotchas
 - CEF/Xcode mismatch: if a build fails on SDK errors, switch CEF branch rather than hacking Xcode.

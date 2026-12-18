@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>newc perf: images</title>
+<style>
+body{font:15px -apple-system,Helvetica,sans-serif;margin:1em;background:#fafafa}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+img{width:100%;height:auto;display:block;border-radius:4px}
+</style>
+</head><body>
+<!-- Image-heavy page for memory measurement (scripts/measure_memory.sh).
+     All images are drawn locally on a canvas and encoded to PNG blobs: no files, no network.
+     24 images of 1600x1000 px, shown scaled down, so decoded bitmaps are a realistic cost. -->
+<h1>Locally generated images</h1>
+<p id="status">drawing...</p>
+<div class="grid" id="grid"></div>
+<script>
+(async () => {
+  const N = 24, W = 1600, H = 1000;
+  const grid = document.getElementById('grid');
+  let seed = 12345;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let i = 0; i < N; i++) {
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const g = c.getContext('2d');
+    const grad = g.createLinearGradient(0, 0, W, H);
+    grad.addColorStop(0, `hsl(${(i * 37) % 360},70%,60%)`);
+    grad.addColorStop(1, `hsl(${(i * 37 + 140) % 360},70%,35%)`);
+    g.fillStyle = grad; g.fillRect(0, 0, W, H);
+    for (let k = 0; k < 400; k++) {   // noise-ish shapes so PNG does not compress to nothing
+      g.fillStyle = `hsla(${Math.floor(rnd() * 360)},80%,${Math.floor(rnd() * 80 + 10)}%,0.6)`;
+      g.beginPath();
+      g.arc(rnd() * W, rnd() * H, rnd() * 60 + 4, 0, Math.PI * 2);
+      g.fill();
+    }
+    const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+    const img = new Image();
+    img.alt = 'generated image ' + (i + 1);
+    img.src = URL.createObjectURL(blob);
+    grid.appendChild(img);
+  }
+  document.getElementById('status').textContent = 'done: ' + N + ' images';
+  document.title = 'newc perf: images (done)';
+})();
+</script>
+</body></html>
