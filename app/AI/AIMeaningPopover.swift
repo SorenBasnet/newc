@@ -7,18 +7,18 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
     private static let padding: CGFloat = 18
 
     enum Mode {
-        case meaning, explanation, summary
+        case meaning, explanation, summary, translation
         var title: String {
-            switch self { case .meaning: return "Meaning"; case .explanation: return "Explanation"; case .summary: return "Summary" }
+            switch self { case .meaning: return "Meaning"; case .explanation: return "Explanation"; case .summary: return "Summary"; case .translation: return "Translation" }
         }
         var busy: String {
-            switch self { case .meaning: return "Looking up…"; case .explanation: return "Explaining…"; case .summary: return "Reading page…" }
+            switch self { case .meaning: return "Looking up…"; case .explanation: return "Explaining…"; case .summary: return "Reading page…"; case .translation: return "Translating…" }
         }
         var width: CGFloat {
-            switch self { case .meaning: return 380; case .explanation: return 460; case .summary: return 480 }
+            switch self { case .meaning: return 380; case .explanation: return 460; case .summary: return 480; case .translation: return 460 }
         }
-        /// Tallest the answer area gets before it scrolls (answers are capped at 700 / 1200 characters).
-        var maxBodyHeight: CGFloat { self == .summary ? 320 : 260 }
+        /// Tallest the answer area gets before it scrolls (answers are capped at 700 / 1200 / 2500 characters: explain / summary / translation).
+        var maxBodyHeight: CGFloat { self == .summary || self == .translation ? 320 : 260 }
     }
 
     private let mode: Mode
@@ -137,7 +137,14 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
         footerLabel.textColor = .secondaryLabelColor
         footerLabel.isHidden = true
 
-        let stack = NSStackView(views: [heading, status, scroll, footerLabel])
+        var views: [NSView] = [heading, status, scroll, footerLabel]
+        if mode == .translation {
+            let title = NSTextField(labelWithString: "Translation → \(AIService.preferredLanguageName())")
+            title.font = .boldSystemFont(ofSize: 15)
+            title.lineBreakMode = .byTruncatingTail
+            views.insert(title, at: 0)
+        }
+        let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -147,7 +154,7 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
         // jump in width when the answer arrives (only its height grows to fit the text).
         stack.widthAnchor.constraint(equalToConstant: width).isActive = true
         stack.heightAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
-        for v in [heading, status, scroll, footerLabel] {
+        for v in views {
             v.widthAnchor.constraint(lessThanOrEqualToConstant: textWidth).isActive = true
         }
 
@@ -165,16 +172,19 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
             showError("No AI model is selected. Choose one from the ✨ menu.")
             return
         }
-        let text = word, mode = self.mode
+        let text = word, mode = self.mode, language = AIService.preferredLanguageName()
         if mode == .summary {
             runSummary(title: word)
             return
         }
         task = Task { @MainActor [weak self] in
             do {
-                let m = mode == .meaning
-                    ? try await AIService.shared.meaning(of: text, using: provider)
-                    : try await AIService.shared.explanation(of: text, using: provider)
+                let m: AIMeaning
+                switch mode {
+                case .meaning: m = try await AIService.shared.meaning(of: text, using: provider)
+                case .translation: m = try await AIService.shared.translation(of: text, to: language, using: provider)
+                default: m = try await AIService.shared.explanation(of: text, using: provider)
+                }
                 guard !Task.isCancelled else { return }
                 self?.showResult(m.text, model: provider.model)
             } catch {

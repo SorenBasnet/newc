@@ -37,6 +37,8 @@ typedef NS_ENUM(NSInteger, BRTerminationStatus) {
 - (void)tab:(BRTab *)tab requestsAIMeaningOfText:(NSString *)text atPoint:(NSPoint)point;
 /// The user chose "AI Explain" (a selection of 6+ words, up to 1000 characters). Same |point| rules.
 - (void)tab:(BRTab *)tab requestsAIExplanationOfText:(NSString *)text atPoint:(NSPoint)point;
+/// The user chose "AI Translate" (any selection of 1+ words, up to 1000 characters, same privacy filters as Explain). Same |point| rules.
+- (void)tab:(BRTab *)tab requestsAITranslationOfText:(NSString *)text atPoint:(NSPoint)point;
 /// The user chose "AI Summarize Page" (anywhere outside an editable field, on an http(s) page).
 - (void)tab:(BRTab *)tab requestsAISummaryAtPoint:(NSPoint)point;
 - (void)tab:(BRTab *)tab didChangeTitle:(NSString *)title;

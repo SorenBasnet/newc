@@ -364,6 +364,56 @@ struct Harness {
         cred.deleteAll(for: emap.id)
         check(AIService.cleanMeaning(String(repeating: "x ", count: 800), maxCharacters: AIService.explainMaxAnswer).count == AIService.explainMaxAnswer, "explain answer capped at 700")
 
+        section("AI Translate")
+        check(AIService.translateInput("  hello\n") == "hello", "translate: one word ok, trimmed")
+        check(AIService.translateInput("") == nil, "translate: empty -> nil")
+        check(AIService.translateInput("write to me@example.com") == nil, "translate: '@' refused")
+        check(AIService.translateInput("call 555-123-4567") == nil, "translate: phone refused")
+        check(AIService.translateInput("card 4111 1111 1111 1111") == nil, "translate: card refused")
+        check(AIService.translateInput("ref 123<<<4567") == nil, "translate: delimiter removal joining digits -> nil")
+        check(AIService.translateInput("year 2026\nline two") != nil, "translate: years and newlines ok")
+        check(AIService.translateInput("a <<>>>< b") == "a  b", "translate: delimiters stripped")
+        check(AIService.translateInput(String(repeating: "a", count: 1001)) == nil, "translate: 1001 chars -> nil")
+        check(AIService.translateInput(String(repeating: "a", count: 1000))?.utf16.count == 1000, "translate: 1000 chars ok")
+        check(!AIService.preferredLanguageName().isEmpty, "translate: language name available")
+        let lname = AIService.preferredLanguageName(for:)
+        check(lname("en-US") == "English" && lname("ne-NP") == "Nepali", "translate: language names")
+        check(lname("zh-Hant-TW").contains("Chinese") && lname("zh-Hant-TW").contains("Traditional"), "translate: zh-Hant keeps script", lname("zh-Hant-TW"))
+        check(lname("zh-Hans-CN").contains("Chinese") && lname("zh-Hans-CN").contains("Simplified"), "translate: zh-Hans keeps script", lname("zh-Hans-CN"))
+        check(lname("sr-Latn").contains("Serbian") && lname("sr-Latn").contains("Latin"), "translate: sr-Latn keeps script", lname("sr-Latn"))
+        check(lname("pt-BR") == "Portuguese", "translate: region dropped", lname("pt-BR"))
+        check(lname("und") == "English" && lname("qaa") == "English" && lname("") == "English" && lname(nil) == "English" && lname("mul") == "English" && lname("zxx") == "English", "translate: unknown -> English")
+        check(AIService.translateInput("482913") == nil && AIService.translateInput("12/25") == nil && AIService.translateInput("+1 (555) 12") == nil, "translate: digits-only refused")
+        check(AIService.translateInput("12 apples") != nil && AIService.translateInput("2026") == nil && AIService.translateInput("-") != nil, "translate: digits with words ok")
+        check(AIService.translateInput("12<<<>>>/25") == nil, "translate: digits-only rechecked after stripping")
+        check(AIService.explainInput("482913 12/25 1 2 3 4") == nil, "explain: digits-only refused")
+        let tsvc = AIService(store: store3, credentials: cred)
+        resetLog()
+        check(await thrown { _ = try await tsvc.translation(of: "me@example.com", to: "English", using: sp) } != nil, "translate: email refused by service")
+        check(await thrown { _ = try await tsvc.translation(of: "hola", to: "English", using: noModel) } == .notConfigured("No AI model is selected. Choose one from the ✨ menu."), "translate: no model -> not configured")
+        check(requests().isEmpty, "translate: refused selections send nothing")
+        let tUser = "Translate into Nepali:\n<<<\nhola\nmundo\n>>>"
+        if let tr = try? await tsvc.translation(of: " hola\nmundo ", to: "Nepali", using: sp) {
+            check(!tr.text.isEmpty && tr.model == "mock-a", "translate returns text and model", tr.text)
+        } else { check(false, "translation(of:) succeeds against mock") }
+        if let r = lastRequest(), let msgs = r.body?["messages"] as? [[String: Any]] {
+            check(msgs.count == 2, "translate request: exactly two messages", "\(msgs.count)")
+            check(msgs.first?["content"] as? String == AIService.translateInstruction, "translate request: fixed system instruction")
+            check(msgs.last?["content"] as? String == tUser, "translate request: only language and passage")
+        } else { check(false, "translate request sent") }
+        resetLog()
+        var tmap = AIProviderPreset.anthropic.makeConfig(); tmap.baseURL = base
+        try? cred.saveAPIKey("sk-translate", for: tmap.id)
+        _ = try? await tsvc.translation(of: "hola", to: "English", using: tmap)
+        if let r = lastRequest() {
+            let um = (r.body?["messages"] as? [[String: Any]])?.first
+            let content = um?["content"] as? String ?? ((um?["content"] as? [[String: Any]])?.first?["text"] as? String)
+            check(r.body?["system"] as? String == AIService.translateInstruction
+                  && content == "Translate into English:\n<<<\nhola\n>>>", "anthropic translate request: system and passage only")
+        } else { check(false, "anthropic translate request sent") }
+        cred.deleteAll(for: tmap.id)
+        check(AIService.cleanMeaning("a\n\nb  c", maxCharacters: AIService.translateMaxAnswer, keepLines: true) == "a\nb c", "translate answer keeps line breaks")
+
         section("AI Summarize Page")
         let words40 = (1...45).map { "word\($0)" }.joined(separator: " ")
         check(AIService.summaryInput(text: "", title: "T") == nil, "summary: empty text refused")
