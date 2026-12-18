@@ -1,0 +1,30 @@
+{
+  "outline": {
+    "page_title": "Financial Aid - Northfield University",
+    "elements": [
+      {"id": "e1", "kind": "heading", "level": 1, "text": "Financial Aid"},
+      {"id": "e2", "kind": "navigation", "text": "Home | About | Admissions | Campus Life | Giving"},
+      {"id": "e3", "kind": "heading", "level": 2, "text": "How to apply"},
+      {"id": "e4", "kind": "list", "text": "4 steps: Create an FSA ID; Complete the FAFSA; Send your tax documents; Accept your award"},
+      {"id": "e5", "kind": "paragraph", "text": "The priority deadline is March 1. Late applications are reviewed as funds allow."},
+      {"id": "e6", "kind": "form_marker", "text": "Upload tax documents"},
+      {"id": "e7", "kind": "ad", "text": "Student loans from Brightway Bank. Apply today."},
+      {"id": "e8", "kind": "link", "text": "Scholarship search"},
+      {"id": "e9", "kind": "link", "text": "Net price calculator"},
+      {"id": "e10", "kind": "paragraph", "text": "Office hours: Mon-Fri 9-4, Hall B room 12. Phone 555-0100."},
+      {"id": "e11", "kind": "paragraph", "text": "Copyright 2026 Northfield University. All rights reserved."}
+    ]
+  },
+  "plan": {
+    "contract": 1,
+    "title_id": "e1",
+    "sections": [
+      {"role": "main_task", "label": "How to apply", "ids": ["e3", "e4", "e5"]},
+      {"role": "form_marker", "label": null, "ids": ["e6"]},
+      {"role": "links", "label": "Helpful tools", "ids": ["e8", "e9"]},
+      {"role": "contact", "label": "Office", "ids": ["e10"]},
+      {"role": "sponsored", "label": null, "ids": ["e7"]}
+    ],
+    "more": ["e2", "e11"]
+  }
+}

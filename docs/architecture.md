@@ -458,3 +458,113 @@ Security rules (enforced in code by `AIEndpointPolicy` and the session):
 - Closing: follow CEF's `DoClose` / `OnBeforeClose` sequence; don't free a tab before `tabDidClose:`.
 - Growing the interface (favicons, downloads, permissions, DevTools...) is fine: add it here
   first, then implement. This file is the source of truth.
+
+## AI Simplified View: instruction layer (Swift only; no bridge, no CEF)
+
+Design: ../agents-lab/reports/ai-instruction-layer.md (owner decisions in ai-simplified-view.md still
+apply). This layer builds and checks the model's **layout plan**. It does not read pages and has no
+UI; page reading (phase A1) will produce the outline type below. **The model arranges page elements
+by ID and never writes content. The text files explain, the validator is the law.**
+
+Files: `app/AI/SimplifiedView/` (Foundation + CryptoKit only; compiled for tests by `tests/ai/run_simplified_tests.sh`, which runs `tests/ai/simplified_tests.swift`)
+- `PageOutline.swift`: the input type (below).
+- `LayoutPlan.swift`: the plan type and its strict JSON parser.
+- `LayoutPlanValidator.swift`: the deterministic rule check.
+- `SimplifiedContract.swift`: loads the contract resources and builds requests.
+- `SimplifiedViewPlanner.swift`: the "retry once, then show the original" policy.
+- `Contract/` (copied by CMake (target `newc_contract`, stamp depends on the files) into `newc.app/Contents/Resources/SimplifiedViewContract/`, read-only):
+  `instructions.md`, `layout-plan.schema.json`, `examples/*.json` (each `{"outline": ..., "plan": ...}`).
+
+### Contract version
+`SimplifiedContract.version == 1`. The first line of `instructions.md` is `# newc layout contract v1`,
+the schema pins `"contract"` to `[1]`, and every example plan has `"contract": 1`. The loader throws
+if any of them disagrees with the code, so a half-updated contract cannot ship. Changing any contract
+text means bumping the version. `SimplifiedContract.fingerprint` (SHA-256 of all contract texts, hex)
+and `version` are the contract part of the future plan-cache key.
+
+### Page outline (input; produced by phase A1, here only synthetic)
+```
+PageOutline { pageTitle: String?, elements: [OutlineElement], originalOnlyReason: String? }
+OutlineElement { id: String  // "e<digits>", unique
+                 kind: heading | paragraph | list | link | image | table | navigation | form_marker | ad | other
+                 level: Int?  // headings only, 1...6
+                 text: String // short visible preview }
+```
+- Visible readable content only. Forms, fields, passwords, payment, cookie banners, hidden/zero-size
+  text are NOT in the outline. A form area is one `form_marker` element whose text is its visible
+  heading only. Detected ads are `ad` elements. There is no kind for a field or a value.
+- A `link` element carries only its link text. The URL stays in newc and never goes to the model.
+- `list`/`table` text is a short summary; A1 decides how (long pages: headings first, details are
+  collapsed by A1 before the request, the contract has no way to do it).
+- `originalOnlyReason != nil` means the safety gate found a login/password/payment field: no request
+  is made, the original page is shown (`PlanOutcome.original(.originalOnlyPage)`).
+- Limits (`OutlineLimits`): 1...400 elements, preview text cut to 240 characters when sent.
+  The model-facing JSON is `{"page_title":..., "elements":[{"id","kind","level"?,"text"}]}`
+  (keys sorted, so requests are deterministic).
+
+### Layout plan (output)
+```json
+{"contract":1,"title_id":"e1",
+ "sections":[{"role":"main_task","label":"How to apply","ids":["e3","e4"]}],
+ "more":["e2"]}
+```
+Roles (closed): `main_task`, `info`, `steps`, `links`, `navigation`, `contact`, `sponsored`,
+`form_marker`. `label` is the only model-written text: null or 1...60 characters of plain text, and it must be null for `sponsored` and `form_marker` sections (newc supplies their wording).
+Nothing in the plan can express HTML, CSS, URLs, scripts, clicks or form data.
+
+### Validator rules (`LayoutPlanValidator`, pure; every failure is a `Violation(rule, detail)`)
+Parse and shape (strict; some servers accept a schema but do not enforce it, so this is never skipped):
+1. `notJSON`: answer is not one JSON object (surrounding whitespace allowed, a code fence is not), or longer than 100,000 characters.
+2. `shape`: wrong or missing key, extra key (top level or section), wrong type.
+3. `contractVersion`: `contract` is not the integer 1 (`1.0`, `1e0` and `true` are rejected).
+4. `unknownRole`: role not in the closed list.
+5. `badLabel`: label empty/whitespace, over 60 characters, has control characters (incl. newlines), `<`, `>` or backticks, a URL (`://`, `www.`), an `@`, 5 or more digits in a row (spaces, dashes, dots and parentheses between digits are ignored), or anything domain-like (a dot between two letters, e.g. `evil.com`, `x.tld`). "Chapter 3. Overview", "Fees & deadlines" and "FAQ" pass.
+6. `tooManySections`: more than 12 sections. `emptySection`: a section with no ids.
+Against the outline:
+7. `unknownID`: an id (in `title_id`, a section or `more`) that is not in the outline.
+8. `duplicateID`: an id placed more than once (title, sections and `more` together).
+9. `missingID`: an outline id placed nowhere. With 7 and 8 this is "nothing lost": every outline id appears exactly once.
+10. `titleNotHeading`: `title_id` is not a `heading` element.
+11. `adNotSponsored`: an `ad` element outside a `sponsored` section (hiding it in `more` is a violation).
+12. `sponsoredNotAd`: a `sponsored` section holds a non-ad element. Ads are never promoted into other sections.
+13. `sponsoredLabel`: a `sponsored` section has a label (newc supplies "Sponsored" itself). At most one `sponsored` section (`duplicateRole`).
+15. `formMarkerLabel`: a `form_marker` section has a label (newc supplies the wording).
+14. `formMarkerMisplaced`: a `form_marker` element outside a `form_marker` section; `formMarkerNotMarker`: a `form_marker` section holds another kind.
+Link targets and all displayed text come from the page, never from the plan.
+"Retry once, then original": `SimplifiedViewPlanner.plan(outline:level:)` sends request 1; if the
+answer fails parse or validation (or is cut off), it sends request 2 = the same request plus a note
+listing the failed rules (rule names, counts and ids only; an id is printed only if it has the form `e<digits>`, otherwise `?`; unexpected keys are counted, never named; never the model's own text); a second
+failure gives `PlanOutcome.original(.invalidPlan(violations))`. Transport/auth/HTTP errors are not
+retried: `.original(.modelError(message))`. An empty or invalid outline gives `.original` without a request.
+
+### Renderer requirement (later phases)
+Labels are model-written text. Whatever renders a plan must **always HTML-escape labels** and show
+them with an **"AI" badge**, so a label can never pass as the page's own words or inject markup.
+The validator's label rules are a second line of defence, not a substitute for escaping.
+
+### Request (`SimplifiedContract.buildRequest`)
+Every request is stateless and carries the whole contract in a fixed order, so the prefix is identical
+each time. This is what would let provider prompt caching work, but **it is not used yet**: no
+`cache_control` is sent (adding it needs a change in `AnthropicClient`, a later task). Prefix size now:
+about 6,000 characters, roughly 1,490 tokens at 4 characters per token (the report's target is 1,500 or
+less; the test fails above that estimate). Examples are the biggest part; a third example would not fit.
+1. `system` = instructions, then the schema (compact JSON), then the examples (each as
+   "Example outline" / "Example plan" JSON).
+2. `jsonSchema` = the schema, so the provider enforces it where it can (Anthropic `output_config.format`,
+   OpenAI-compatible `response_format`). The schema uses only type/enum/required/additionalProperties
+   (no length or pattern keywords, which some providers reject); lengths are checked by the validator.
+3. `userText` = `Level: light|balanced|minimal`, then the outline between `<<<PAGE_OUTLINE` and
+   `PAGE_OUTLINE>>>`, labelled untrusted page content. Delimiter-like sequences (`<<<`, `>>>`) are
+   removed from page text first. The level is an enum, never free text.
+No change to the request contents of Meaning, Explain or Summarize.
+
+### Outline budget (for A1)
+Ollama's default context window is small (2,048 to 4,096 tokens, depending on version and model), and
+the prefix alone is about 1,500 tokens. A full 400-element outline (up to 240 characters per element)
+cannot fit such a context. A1 must keep the outline to a few hundred tokens for default Ollama (for
+example, headings and short previews first, the rest grouped), or the user must raise `num_ctx`; the
+later native Ollama API can set `num_ctx` per request. This layer only enforces the 400-element cap.
+
+### Not in this task
+UI; page reading/outline building (A1); the plan cache; rendering the plan (the view is static HTML
+from newc's template, labels shown with an "AI" badge); the level setting UI.

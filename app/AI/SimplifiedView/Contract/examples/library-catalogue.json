@@ -1,0 +1,24 @@
+{
+  "outline": {
+    "page_title": "Search results - Oak Library",
+    "elements": [
+      {"id": "e1", "kind": "heading", "level": 1, "text": "Search results for climate policy"},
+      {"id": "e2", "kind": "navigation", "text": "Catalogue | Databases | Study rooms | My account"},
+      {"id": "e3", "kind": "paragraph", "text": "142 results. Showing 1-3."},
+      {"id": "e4", "kind": "link", "text": "Climate Policy and Politics (2024), book, available"},
+      {"id": "e5", "kind": "link", "text": "Carbon Markets Explained (2022), ebook, online access"},
+      {"id": "e6", "kind": "link", "text": "Adapting Cities (2021), book, checked out"},
+      {"id": "e7", "kind": "link", "text": "Next page"},
+      {"id": "e8", "kind": "paragraph", "text": "Ask a librarian: chat or email help@oaklibrary.example"}
+    ]
+  },
+  "plan": {
+    "contract": 1,
+    "title_id": "e1",
+    "sections": [
+      {"role": "main_task", "label": "Results", "ids": ["e3", "e4", "e5", "e6", "e7"]},
+      {"role": "contact", "label": "Need help?", "ids": ["e8"]}
+    ],
+    "more": ["e2"]
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "properties": {
+    "contract": { "type": "integer", "enum": [1] },
+    "title_id": { "type": ["string", "null"] },
+    "sections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": ["main_task", "info", "steps", "links", "navigation", "contact", "sponsored", "form_marker"]
+          },
+          "label": { "type": ["string", "null"], "description": "Plain text, at most 60 characters. Must be null for sponsored and form_marker sections. No URLs, emails, phone numbers or HTML." },
+          "ids": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["role", "label", "ids"],
+        "additionalProperties": false
+      }
+    },
+    "more": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["contract", "title_id", "sections", "more"],
+  "additionalProperties": false
+}
