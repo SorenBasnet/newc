@@ -167,7 +167,7 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
         }
         let text = word, mode = self.mode
         if mode == .summary {
-            runSummary(title: word, provider: provider)
+            runSummary(title: word)
             return
         }
         task = Task { @MainActor [weak self] in
@@ -189,7 +189,7 @@ final class AIMeaningPopover: NSObject, NSPopoverDelegate {
         }
     }
 
-    private func runSummary(title: String, provider firstProvider: AIProviderConfig) {
+    private func runSummary(title: String) {
         guard let tab = summaryTab else { showError("Couldn't read this page."); return }
         task = Task { @MainActor [weak self] in
             // The bridge always answers once (nil if the tab closed or navigated). A late answer after

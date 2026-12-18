@@ -189,29 +189,73 @@ Added to `BRTab.h`:
   boundary (`truncated = YES`).
 - Sensitive check, done BEFORE the text is requested. Contact and search forms do not block (their
   values are not in the text). It has three parts:
-  1. The main-frame URL path (case-insensitive, by path segment): a segment equal to `auth`, `oauth`
-     or `sso`, or starting with `login`, `signin`, `sign-in`, `checkout` or `payment`, or the path
-     containing `/account/login`.
+  1. The main-frame URL (`brscan::SensitiveMainFrameURL`, parsed with `NSURLComponents`). A path segment
+     (extension dropped, camelCase split, case-insensitive) is sensitive when it
+     - equals `auth`, `oauth`, `sso`, `login`, `signin`, `sign-in`, `sign_in`, `log-in`, `logon`,
+       `signon`, `checkout`, `payment`, `payments`, `pay`, `authorize`, `authenticate`,
+       `authentication`, `j_security_check` or `j_spring_security_check`;
+     - starts with `login`, `signin` (not `signing`), `signon`, `logon`, `checkout`, `payment` or
+       `oauth`, with or without a separator (`login-help`, `LoginPage`, `checkout-step-2`,
+       `checkout_shipping`, `paymentmethod`, `payment-details`, `oauth2`);
+     - has `auth`, `sso`, `authorize`, `authenticate` or `authentication` as its first word (`auth2`,
+       `auth-callback`), or starts with the words sign in / log in / log on / sign on (`SignInPage`, `log_in`).
+     The path containing `/account/login` also blocks. The query is checked too: the values of the keys
+     `route`, `action`, `page` and `wc-ajax`, and any value containing `/`, are treated as a path
+     (`?route=account/login`, `?route=checkout/checkout`, `?action=login` block; `?q=login` does not).
+     Fail-safe on purpose: `payment-apps-explained` and `checkout-line-tips` article slugs are blocked
+     too (no clean rule separates them from payment pages). `pay` blocks only as a whole segment.
   2. The DOM, through the DevTools protocol (`ExecuteDevToolsMethod` + `AddDevToolsMessageObserver`;
      its own session, independent of the DevTools window, removed when the job ends):
      `DOM.getDocument` with `depth: -1, pierce: true` (whole tree incl. same-process iframes and
-     shadow roots). The JSON is parsed and walked on a background queue (iteratively, no CEF
-     objects), and the answer is delivered back on the main thread. A page is sensitive when:
+     shadow roots). User-agent shadow roots (`shadowRootType` `user-agent`, the browser's own
+     internals) are skipped as a defensive measure only: they never hold page content, and in CEF 150
+     their inner editor carries no `contenteditable`, so the skip is not what keeps text fields from
+     counting as editors. The JSON is parsed and walked on a background queue (iteratively, no CEF
+     objects), and the answer is delivered back on the main thread. Matching rules live in
+     `bridge/BRScanRules.h` (Foundation only; tested by `tests/bridge/run_scan_rules_test.sh`).
+     "Words" are lowercased runs of letters: values are split at every non-letter (digits, `-`, `_`,
+     `.`) and at camelCase boundaries (`cardNumber` -> `card`, `number`; an all-caps run stays one word,
+     `USERPASS`). URLs are split into host labels, path segments (empty ones kept out) and query keys
+     and values. A page is sensitive when:
      - an `<input>` has `type` containing `password`; an `autocomplete` token `cc-*`,
        `current-password`, `new-password`, `one-time-code`, `username` or `webauthn`; or a name/id
-       containing `cardnumber`, `card-number`, `card_number`, `cardnum`, `cc-number`, `cc_number`,
-       `ccnumber`, `cc-num`, `cvv`, `cvc`, `securitycode`, `security-code`, `pass`, `pwd` or `otp`;
-     - a `<form>` `action` contains `login`, `signin`, `sign-in`, `sign_in`, `log-in`, `auth`,
-       `session` or `checkout`;
-     - an `<iframe>/<frame>/<object>/<embed>` has a src/name/id/title/data containing `stripe`,
-       `paypal`, `braintree`, `adyen`, `squareup`, `checkout`, `payment`, `login`, `signin`,
-       `sign-in`, `accounts.`, `auth`, `oauth`, `sso`, `okta`, `auth0`, `log-in`, `sign_in`,
-       `pay.google`, `klarna`, `applepay` or `apple-pay`;
+       that contains `password`, `passwd` or `passwort` anywhere; has a whole word `pass`, `passe`,
+       `passw`, `passcode`, `passphrase`, `passkey`, `pwd`, `otp`, `totp`, `mfa`, `passport`
+       (government ID, blocked on purpose), `ssn`, `cardnumber`, `cardnum`, `ccnumber`, `ccnum`, `cvv`,
+       `cvc`, `securitycode`; has a word starting or ending with `otp`, `cardnumber`, `ccnumber`,
+       `securitycode`, `cvv` or `cvc` (`otpcode`, `cardnumberfield`); has a word ending with `pass`
+       (`userpass`, `loginpass`, `USERPASS`) except `bypass`, `compass`, `overpass`, `underpass`,
+       `trespass`, `surpass`, `impass`; or has the adjacent words `card number`, `card num`,
+       `cc number`, `cc num`, `security code`. `pass` as a word PREFIX does not count, so
+       `passenger`, `passage`, `passive` stay allowed, as do `rootPath`, `footprint`, `hotpink`;
+     - a `<form>` `action` (host labels by the same rules as frames below, path segments, plus query keys and values) has a word `login`, `signin`,
+       `signon`, `logon`, `auth`, `oauth`, `sso`, `authorize`, `authenticate`, `authentication`,
+       `session`, `sessions` or `checkout`; a word starting or ending with `login`, `signin` (not
+       `signing`) or `checkout` (`userlogin`, `checkoutnow`); or the adjacent words sign in, log in,
+       log on, sign on or security check (`j_security_check`, `j_spring_security_check`). Matches:
+       `/auth/`, `/auth//callback`, `/login.php`, `/wp-login.php`, `?action=login`, `?login`,
+       `index.php?route=account/login`, `/?wc-ajax=checkout`; not `/authors/`, `?author=`;
+     - an `<iframe>/<frame>/<object>/<embed>`: its `name`/`id` has the word `auth`, `oauth`, `sso`,
+       `login`, `signin`, `signon`, `logon`, `checkout`, `payment`, `payments`, `pay`, `authorize`,
+       `authenticate`, `authentication` or the pairs sign in / log in / log on / sign on, or STARTS with
+       `login`, `signin`, `checkout`, `payment` or `auth` (`loginframe`, `authiframe`; `author...` is
+       not `auth`; `authentic...` is not `auth` either); its `src`/`data` URL has such a word in a host
+       label, in a path segment (also the main-frame segment rules above), or in the narrow query
+       rules (only the values of `route`, `action`, `page`, `wc-ajax` as a path; a key that is itself
+       a login word such as `?login`; an OAuth request, `response_type` with `redirect_uri` or
+       `client_id`; titles, share ids and other values are ignored); a host label equal to `accounts`,
+       starting with `login`, `signin`, `checkout`, `payment` or `authentication`, or ending with
+       `payment`, `payments`, `checkout` or `login` (`authentication.td.com`, `hpp.realexpayments.com`);
+       or name/id/URL contains (substring, distinctive names only) `stripe`, `paypal`, `braintree`,
+       `adyen`, `squareup`, `klarna`, `okta`, `auth0`, `pay.google`, `applepay` or `apple-pay`. The
+       `title` is NOT used (a video embed's title is the video's title);
      - any element has a `contenteditable` attribute that is not `false` (the text of an editor
-       would include drafts being typed).
+       would include drafts being typed). This stays blocking on purpose.
      Cross-process iframes cannot be looked into; they are not read by `GetText` either (main frame
      only), so only the iframe-name heuristic applies to them. A field added by script after the
-     check is not seen. These substring lists are deliberately over-eager.
+     check is not seen. Known false positives: article slugs starting with `payment`/`checkout`/`login`;
+     form actions with a `?q=login`-style query; a frame name starting with `auth`/`login`;
+     words ending in `pass` not in the exception list.
   3. If sensitive: `hasSensitiveForm = YES`, EMPTY `text`; the text is never even requested.
 - FAIL CLOSED: when the check cannot complete (cannot attach/send, DevTools error, unparseable or
   oversized (> 2 million nodes) tree, detached agent, or the 3 s check timeout) the result has

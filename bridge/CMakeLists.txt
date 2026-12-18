@@ -5,6 +5,7 @@ add_library(newc_bridge STATIC
   BRVersion.h
   BRVersion.mm
   BRInternal.h
+  BRScanRules.h
   BREngine.mm
   BRApplication.mm
   BRTab.mm
