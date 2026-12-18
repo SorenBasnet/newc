@@ -1,6 +1,7 @@
 #import "BRTab.h"
 #import "BRInternal.h"
 
+#import "BRScanRules.h"
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_context_menu_handler.h"
@@ -282,39 +283,12 @@ class BRPageTextJob : public CefDevToolsMessageObserver, public CefStringVisitor
     return f && f->GetIdentifier() == frame_id_ && f->GetURL() == frame_url_;
   }
 
-  // Login / checkout style paths (case-insensitive), by path segment.
-  static bool SensitivePath(NSString* url) {
-    NSURL* parsed = [NSURL URLWithString:url];
-    NSString* path = [parsed.path lowercaseString] ?: @"";
-    if ([path containsString:@"/account/login"]) return true;
-    for (NSString* seg in [path componentsSeparatedByString:@"/"]) {
-      if ([seg isEqualToString:@"auth"] || [seg isEqualToString:@"oauth"] || [seg isEqualToString:@"sso"]) return true;
-      for (NSString* pre in @[@"login", @"signin", @"sign-in", @"checkout", @"payment"]) {
-        if ([seg hasPrefix:pre]) return true;
-      }
-    }
-    return false;
-  }
-
-  static BOOL ContainsAny(NSString* hay, NSArray<NSString*>* needles) {
-    for (NSString* n in needles) if ([hay containsString:n]) return YES;
-    return NO;
-  }
+  // Login / checkout style paths (rules in BRScanRules.h).
+  static bool SensitivePath(NSString* url) { return brscan::SensitiveMainFrameURL(url); }
 
   // Parses the DOM.getDocument result and walks the whole tree (iteratively: no recursion limit).
   // Runs on a background queue; touches no CEF object.
   static Scan ScanTree(NSData* data) {
-    static NSArray<NSString*>* cardWords = @[@"cardnumber", @"card-number", @"card_number", @"cardnum",
-                                             @"cc-number", @"cc_number", @"ccnumber", @"cc-num", @"cvv",
-                                             @"cvc", @"securitycode", @"security-code"];
-    static NSArray<NSString*>* loginNames = @[@"pass", @"pwd", @"otp"];
-    static NSArray<NSString*>* actionWords = @[@"login", @"signin", @"sign-in", @"sign_in", @"log-in",
-                                               @"auth", @"session", @"checkout"];
-    static NSArray<NSString*>* frameWords = @[@"stripe", @"paypal", @"braintree", @"adyen", @"squareup",
-                                              @"checkout", @"payment", @"login", @"signin", @"sign-in",
-                                              @"accounts.", @"auth", @"oauth", @"sso", @"okta", @"auth0",
-                                              @"log-in", @"sign_in", @"pay.google", @"klarna",
-                                              @"applepay", @"apple-pay"];
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![json isKindOfClass:NSDictionary.class]) return kScanFailed;
     id root = ((NSDictionary*)json)[@"root"];
@@ -335,7 +309,8 @@ class BRPageTextJob : public CefDevToolsMessageObserver, public CefStringVisitor
       for (NSUInteger i = 0; attrs && i + 1 < attrs.count; i += 2) {
         if (![attrs[i] isKindOfClass:NSString.class] || ![attrs[i + 1] isKindOfClass:NSString.class]) continue;
         NSString* key = [attrs[i] lowercaseString];
-        NSString* val = [attrs[i + 1] lowercaseString];
+        NSString* raw = attrs[i + 1];   // original case: camelCase words are split on it
+        NSString* val = [raw lowercaseString];
         // Text the user may be typing (drafts) would be part of the page text.
         if ([key isEqualToString:@"contenteditable"] && ![val isEqualToString:@"false"]) return kScanSensitive;
         if (isInput) {
@@ -347,17 +322,28 @@ class BRPageTextJob : public CefDevToolsMessageObserver, public CefStringVisitor
                   [tok isEqualToString:@"username"] || [tok isEqualToString:@"webauthn"]) return kScanSensitive;
             }
           }
-          if (([key isEqualToString:@"name"] || [key isEqualToString:@"id"]) &&
-              (ContainsAny(val, cardWords) || ContainsAny(val, loginNames))) return kScanSensitive;
+          if (([key isEqualToString:@"name"] || [key isEqualToString:@"id"]) && brscan::SensitiveInputName(raw))
+            return kScanSensitive;
         } else if (isForm) {
-          if ([key isEqualToString:@"action"] && ContainsAny(val, actionWords)) return kScanSensitive;
+          if ([key isEqualToString:@"action"] && brscan::SensitiveFormAction(raw)) return kScanSensitive;
         } else if (isFrame) {
-          if (([key isEqualToString:@"src"] || [key isEqualToString:@"name"] || [key isEqualToString:@"id"] ||
-               [key isEqualToString:@"title"] || [key isEqualToString:@"data"]) && ContainsAny(val, frameWords))
+          // |title| is deliberately not used: a video embed's title is the video's title.
+          if (([key isEqualToString:@"name"] || [key isEqualToString:@"id"]) && brscan::SensitiveFrameName(raw))
+            return kScanSensitive;
+          if (([key isEqualToString:@"src"] || [key isEqualToString:@"data"]) && brscan::SensitiveFrameURL(raw))
             return kScanSensitive;
         }
       }
-      for (NSString* k in @[@"children", @"shadowRoots", @"pseudoElements"]) {
+      // User-agent shadow roots (the browser's own internals for <input>, <video> ...) never hold page
+      // content, so they are skipped. Defensive only: in CEF 150 their inner editor carries no
+      // contenteditable attribute, so skipping is not what keeps text fields from counting as editors.
+      for (id c in ([node[@"shadowRoots"] isKindOfClass:NSArray.class] ? node[@"shadowRoots"] : @[])) {
+        if (![c isKindOfClass:NSDictionary.class]) continue;
+        id type = ((NSDictionary*)c)[@"shadowRootType"];
+        if ([type isKindOfClass:NSString.class] && [(NSString*)type isEqualToString:@"user-agent"]) continue;
+        [stack addObject:c];
+      }
+      for (NSString* k in @[@"children", @"pseudoElements"]) {
         id list = node[k];
         if (![list isKindOfClass:NSArray.class]) continue;
         for (id c in (NSArray*)list) if ([c isKindOfClass:NSDictionary.class]) [stack addObject:c];
