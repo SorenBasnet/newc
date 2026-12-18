@@ -71,6 +71,11 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         AIMeaningPopover.show(word: text, mode: .explanation, at: point, in: tab.view)
     }
 
+    func tab(_ tab: BRTab, requestsAITranslationOfText text: String, at point: NSPoint) {
+        guard tab === active?.tab else { return }
+        AIMeaningPopover.show(word: text, mode: .translation, at: point, in: tab.view)
+    }
+
     func tab(_ tab: BRTab, requestsAISummaryAt point: NSPoint) {
         guard tab === active?.tab else { return }
         AIMeaningPopover.showSummary(of: tab, at: point)

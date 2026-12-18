@@ -486,12 +486,18 @@ class BRClient : public CefClient,
                            CefRefPtr<CefMenuModel> model) override {
     CEF_REQUIRE_UI_THREAD();
     if (![BREngine offersAIMeaning]) return;
+    // Translate goes in first so Meaning / Explain (inserted next, also right after Copy) sit above it.
+    // With Copy present each item is inserted right after it, so Translate goes in first; without
+    // Copy items are appended, so Translate must go in last. Either way it ends up below Meaning/Explain.
+    bool hasCopy = model->GetIndexOf(MENU_ID_COPY) >= 0;
+    if (hasCopy && AITranslateText(params) != nil) AddAIItem(model, MENU_ID_USER_FIRST + 3, "AI Translate");
     // Meaning (1-5 words) and Explain (6+ words) never both qualify for the same selection.
     if (AIMeaningText(params) != nil) {
       AddAIItem(model, MENU_ID_USER_FIRST, "AI Meaning");
     } else if (AIExplainText(params) != nil) {
       AddAIItem(model, MENU_ID_USER_FIRST + 1, "AI Explain");
     }
+    if (!hasCopy && AITranslateText(params) != nil) AddAIItem(model, MENU_ID_USER_FIRST + 3, "AI Translate");
     // Summarize: anywhere on an http(s) page outside editable fields, after a separator at the end.
     if (AISummaryOffered(params)) {
       if (model->GetCount() > 0) model->AddSeparator();
@@ -516,6 +522,14 @@ class BRClient : public CefClient,
                         @selector(tab:requestsAIExplanationOfText:atPoint:),
                         ^(id<BRTabDelegate> d, BRTab* t, NSString* text, NSPoint p) {
                           [d tab:t requestsAIExplanationOfText:text atPoint:p];
+                        });
+      return true;
+    }
+    if (command_id == MENU_ID_USER_FIRST + 3) {
+      DispatchAIRequest(browser, params, AITranslateText(params),
+                        @selector(tab:requestsAITranslationOfText:atPoint:),
+                        ^(id<BRTabDelegate> d, BRTab* t, NSString* text, NSPoint p) {
+                          [d tab:t requestsAITranslationOfText:text atPoint:p];
                         });
       return true;
     }
@@ -704,6 +718,17 @@ class BRClient : public CefClient,
 
   // Trimmed selection when it qualifies for AI Explain (6+ words, <= 1000 chars), else nil.
   static NSString* AIExplainText(CefRefPtr<CefContextMenuParams> params) {
+    return AIPassageText(params, 6);
+  }
+
+  // Trimmed selection when it qualifies for AI Translate (1+ words, <= 1000 chars, same privacy rules).
+  static NSString* AITranslateText(CefRefPtr<CefContextMenuParams> params) {
+    return AIPassageText(params, 1);
+  }
+
+  // Shared by Explain and Translate: non-editable selection of |minWords|+ words, <= 1000 UTF-16
+  // units, no "@", no 7+ digit run (spaces, dashes, dots, parentheses ignored).
+  static NSString* AIPassageText(CefRefPtr<CefContextMenuParams> params, NSUInteger minWords) {
     if (!(params->GetTypeFlags() & CM_TYPEFLAG_SELECTION)) return nil;
     if ((params->GetTypeFlags() & CM_TYPEFLAG_EDITABLE) || params->IsEditable()) return nil;
     NSString* text = [Str(params->GetSelectionText())
@@ -721,11 +746,17 @@ class BRClient : public CefClient,
         run = 0;
       }
     }
+    // Only digits and separators (one-time codes, PINs, dates): refused.
+    NSMutableCharacterSet* nonNumber = [NSMutableCharacterSet whitespaceAndNewlineCharacterSet];
+    [nonNumber formUnionWithCharacterSet:decimals];
+    [nonNumber addCharactersInString:@"-.()/+"];
+    if ([text rangeOfCharacterFromSet:nonNumber.invertedSet].location == NSNotFound &&
+        [text rangeOfCharacterFromSet:decimals].location != NSNotFound) return nil;
     NSUInteger words = 0;
     for (NSString* w in [text componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
       if (w.length) words++;
     }
-    return words >= 6 ? text : nil;
+    return words >= minWords ? text : nil;
   }
 
   // Trimmed selection when it qualifies for AI Meaning, else nil.
