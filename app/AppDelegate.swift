@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func goForward(_ sender: Any?) { browser?.goForward(sender) }
 
     @objc func newTab(_ sender: Any?) { browser?.newTab(sender) }
+    @objc func newAITab(_ sender: Any?) { browser?.newAITab(sender) }
     /// True unless another window (DevTools, Settings, ...) is key: browser-tab actions must not
     /// act on the browser window from there.
     private var browserIsKey: Bool {
@@ -123,7 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if !browserIsKey {
             switch item.action {
             case #selector(closeTab(_:)): return NSApp.keyWindow?.styleMask.contains(.closable) ?? false
-            case #selector(newTab(_:)), #selector(showSettings(_:)), #selector(showDownloads(_:)),
+            case #selector(newTab(_:)), #selector(newAITab(_:)), #selector(showSettings(_:)), #selector(showDownloads(_:)),
                  #selector(showHistory(_:)), #selector(reopenClosedTab(_:)), #selector(clearHistory(_:)),
                  #selector(openHistoryItem(_:)), #selector(toggleAlwaysShowToolbar(_:)):
                 break   // fall through to the normal rules below
@@ -139,15 +140,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         switch item.action {
         case #selector(goBack(_:)): return b.canGoBack
         case #selector(goForward(_:)): return b.canGoForward
-        case #selector(reloadPage(_:)), #selector(toggleDevTools(_:)): return b.hasTab
+        case #selector(reloadPage(_:)), #selector(toggleDevTools(_:)): return b.hasWebTab
+        case #selector(newAITab(_:)): return true
         case #selector(stopPage(_:)): return b.pageIsLoading
         case #selector(openLocation(_:)): return b.hasTab
         case #selector(closeTab(_:)): return b.hasTab
         case #selector(nextTab(_:)), #selector(previousTab(_:)): return b.tabCount > 1
         case #selector(selectTabByNumber(_:)): return item.tag == 9 ? b.tabCount > 0 : item.tag <= b.tabCount
         case #selector(showFind(_:)), #selector(zoomIn(_:)), #selector(zoomOut(_:)), #selector(zoomReset(_:)):
-            return b.hasTab
-        case #selector(findNextMatch(_:)), #selector(findPreviousMatch(_:)): return b.hasTab
+            return b.hasWebTab
+        case #selector(findNextMatch(_:)), #selector(findPreviousMatch(_:)): return b.hasWebTab
         case #selector(showSettings(_:)), #selector(showDownloads(_:)): return true
         case #selector(toggleAlwaysShowToolbar(_:)):
             item.state = Preferences.shared.alwaysShowToolbar ? .on : .off

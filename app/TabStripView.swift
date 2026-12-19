@@ -4,6 +4,7 @@ protocol TabStripDelegate: AnyObject {
     func tabStrip(_ strip: TabStripView, didSelect index: Int)
     func tabStrip(_ strip: TabStripView, didClose index: Int)
     func tabStripDidRequestNewTab(_ strip: TabStripView)
+    func tabStripDidRequestNewAITab(_ strip: TabStripView)
 }
 
 /// A single tab: favicon (or spinner while loading), title, close button.
@@ -161,19 +162,18 @@ final class TabStripView: NSView {
     private var tabViews: [TabView] = []
     /// Room kept free on the left (traffic-light buttons); 8 in full screen.
     var leadingInset: CGFloat = 78 { didSet { needsLayout = true } }
-    private let plusButton = NSButton()
+    private let plusButton = ChromeIconButton(symbol: "plus", label: "New Tab", toolTip: "New Tab (\u{2318}T)")
+    private let aiButton = ChromeIconButton(symbol: "sparkles", label: "New AI Tab", toolTip: "New AI Tab (\u{21E7}\u{2318}A)")
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        plusButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New Tab")
-        plusButton.imagePosition = .imageOnly
-        plusButton.isBordered = false
-        plusButton.toolTip = "New Tab"
-        plusButton.setAccessibilityLabel("New Tab")
         plusButton.target = self
         plusButton.action = #selector(plusClicked)
+        aiButton.target = self
+        aiButton.action = #selector(aiClicked)
         addSubview(plusButton)
+        addSubview(aiButton)
         setAccessibilityRole(.tabGroup)
         setAccessibilityLabel("Tabs")
         refreshBackground()
@@ -202,15 +202,21 @@ final class TabStripView: NSView {
     func select(_ index: Int) { delegate?.tabStrip(self, didSelect: index) }
     func close(_ index: Int) { delegate?.tabStrip(self, didClose: index) }
     @objc private func plusClicked() { delegate?.tabStripDidRequestNewTab(self) }
+    @objc private func aiClicked() { delegate?.tabStripDidRequestNewAITab(self) }
+
+    /// Right-end buttons: identical frames in the slim row (see `ChromeIconButton`).
+    static let buttonGap: CGFloat = 2
+    static let buttonMargin: CGFloat = 8
 
     override func layout() {
         super.layout()
-        let plusSize: CGFloat = 28
-        let margin: CGFloat = 8
-        // "+" is pinned to the right and never overlaps tabs.
-        plusButton.frame = NSRect(x: bounds.width - plusSize - margin,
-                                  y: (bounds.height - plusSize) / 2, width: plusSize, height: plusSize)
-        let avail = max(0, bounds.width - leadingInset - margin - plusSize - 4)
+        let size = ChromeIconButton.size
+        let margin = TabStripView.buttonMargin
+        // "+" and AI are pinned to the right and never overlap tabs.
+        let y = floor((bounds.height - size) / 2)
+        aiButton.frame = NSRect(x: bounds.width - size - margin, y: y, width: size, height: size)
+        plusButton.frame = NSRect(x: aiButton.frame.minX - TabStripView.buttonGap - size, y: y, width: size, height: size)
+        let avail = max(0, plusButton.frame.minX - leadingInset - 4)
         let n = tabViews.count
         guard n > 0 else { return }
         let sel = tabViews.firstIndex { $0.isSelected }

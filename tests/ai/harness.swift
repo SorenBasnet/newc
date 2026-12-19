@@ -479,6 +479,108 @@ struct Harness {
         try? cred.saveAPIKey("sk-only-key", for: mixed.id)
         check(await thrown { _ = try await svc.listModels(mixedOAuth) } == .missingCredential, "api key is not used as an OAuth token")
 
+        // MARK: Chat (AI mode)
+        section("AI chat: SSE, decoders, history, streaming")
+        do {
+            var p = SSEParser()
+            let bytes = Data("event: a\ndata: h\u{e9}llo \u{1F30D}\n\n: c\ndata: x\r\ndata: y\r\n\r\n".utf8)
+            var evs: [SSEEvent] = []
+            for b in bytes { evs += p.feed(Data([b])) }   // one byte at a time: splits every multibyte character
+            check(evs == [SSEEvent(event: "a", data: "h\u{e9}llo \u{1F30D}"), SSEEvent(event: nil, data: "x\ny")], "SSE parser: byte-by-byte, multibyte, CRLF, comments", "\(evs)")
+            var q = SSEParser()
+            _ = q.feed(Data("data: tail".utf8))
+            check(q.finish() == [SSEEvent(event: nil, data: "tail")], "SSE parser: unterminated final event on finish")
+
+            var ad = AnthropicStreamDecoder()
+            func a(_ e: String?, _ j: String) throws -> ChatStreamStep { try ad.step(SSEEvent(event: e, data: j)) }
+            check((try? a("content_block_delta", #"{"delta":{"type":"text_delta","text":"hi"}}"#)) == .text("hi"), "anthropic decoder: text_delta")
+            check((try? a(nil, #"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"x"}}"#)) == ChatStreamStep.none, "anthropic decoder: thinking ignored")
+            _ = try? a("message_delta", #"{"delta":{"stop_reason":"max_tokens"}}"#)
+            let e1 = await thrown { _ = try a("message_stop", "{}") }
+            check(e1 == .truncated, "anthropic decoder: max_tokens -> truncated", "\(String(describing: e1))")
+            var ad2 = AnthropicStreamDecoder()
+            let e2 = await thrown { _ = try ad2.step(SSEEvent(event: "error", data: #"{"type":"error","error":{"message":"overloaded"}}"#)) }
+            check(e2 == .http(status: 500, message: "overloaded"), "anthropic decoder: error event", "\(String(describing: e2))")
+
+            var od = OpenAIStreamDecoder()
+            check((try? od.step(SSEEvent(event: nil, data: #"{"choices":[{"delta":{"content":"yo"}}]}"#))) == .text("yo"), "openai decoder: delta content")
+            check((try? od.step(SSEEvent(event: nil, data: "[DONE]"))) == .finished, "openai decoder: [DONE]")
+            check((try? od.step(SSEEvent(event: nil, data: #"{"choices":[{"delta":{"content":"end"},"finish_reason":"length"}]}"#))) == .textThenError("end", .truncated), "openai decoder: content with finish_reason length is not dropped")
+            let e3 = await thrown { _ = try od.step(SSEEvent(event: nil, data: #"{"choices":[{"delta":{},"finish_reason":"length"}]}"#)) }
+            check(e3 == .truncated, "openai decoder: length -> truncated")
+
+            let turns = [AIChatTurn(role: .user, text: String(repeating: "a", count: 50)),
+                         AIChatTurn(role: .assistant, text: String(repeating: "b", count: 50)),
+                         AIChatTurn(role: .user, text: "c"), AIChatTurn(role: .assistant, text: " "),
+                         AIChatTurn(role: .user, text: "latest")]
+            let t1 = AIChatHistory.trimmed(turns, maxCharacters: 60)
+            check(t1.map(\.text) == ["c\n\nlatest"], "history: drops empty turns, merges same-role neighbours, keeps recent within the limit", "\(t1.map(\.text))")
+            check(AIChatHistory.trimmed(turns, maxCharacters: 1000).count == 3, "history: all kept when small (merged to alternate)")
+            let alt = AIChatHistory.trimmed(turns, maxCharacters: 1000)
+            check(zip(alt, alt.dropFirst()).allSatisfy { $0.role != $1.role }, "history: roles alternate (retry after failed answer)")
+            let t2 = AIChatHistory.trimmed([AIChatTurn(role: .user, text: String(repeating: "z", count: 100))], maxCharacters: 10)
+            check(t2.count == 1 && t2[0].text.count == 10, "history: latest always included (cut when alone too long)")
+            let t3 = AIChatHistory.trimmed([AIChatTurn(role: .user, text: "u"), AIChatTurn(role: .assistant, text: "bbbbbbbb"), AIChatTurn(role: .user, text: "x")], maxCharacters: 10)
+            check(t3.first?.role == .user, "history: starts at a user turn", "\(t3)")
+
+            let ac = AnthropicClient(baseURL: base, model: "claude-opus-5-5", credential: .apiKey("k"))
+            let body = ac.buildChatBody(AIChatRequest(system: "s", turns: turns, maxTokens: 4096, effort: "low"))
+            check(body["stream"] as? Bool == true && body["max_tokens"] as? Int == 4096, "anthropic chat body: stream + max_tokens")
+            check((body["output_config"] as? [String: Any])?["effort"] as? String == "low", "anthropic chat body: effort low")
+            check((body["messages"] as? [[String: String]])?.count == 5 && body["system"] as? String == "s", "anthropic chat body: messages + system")
+            let oc = OpenAICompatibleClient(baseURL: base + "/oa", model: "m", credential: .none)
+            let ob = oc.buildChatBody(AIChatRequest(system: "s", turns: turns, reasoningEffort: "none"), host: "localhost")
+            check(ob["stream"] as? Bool == true && ob["reasoning_effort"] as? String == "none" && ob["max_tokens"] as? Int == 4096, "openai chat body: stream, reasoning_effort, max_tokens")
+            check((ob["messages"] as? [[String: String]])?.first?["role"] == "system", "openai chat body: system first")
+            let ob2 = oc.buildChatBody(AIChatRequest(turns: turns), host: "api.openai.com")
+            check(ob2["max_completion_tokens"] as? Int == 4096 && ob2["max_tokens"] == nil && ob2["reasoning_effort"] == nil, "openai chat body: max_completion_tokens for api.openai.com")
+
+            func collect(_ s: AsyncThrowingStream<String, Error>) async -> (String, AIError?) {
+                var text = ""
+                do { for try await c in s { text += c } } catch let e as AIError { return (text, e) } catch { return (text, .network("\(error)")) }
+                return (text, nil)
+            }
+            resetLog()
+            let (at, ae) = await collect(ac.streamChat(AIChatRequest(system: "s", turns: [AIChatTurn(role: .user, text: "hi")])))
+            check(at == "H\u{e9}llo \u{1F30D} world" && ae == nil, "anthropic streaming over the mock (multibyte split across writes)", "\(at) \(String(describing: ae))")
+            if let r = lastRequest() {
+                check(r.body?["stream"] as? Bool == true && r.headers["x-api-key"] == "k", "anthropic stream request: stream:true + key")
+            }
+            let (ot, oe) = await collect(oc.streamChat(AIChatRequest(turns: [AIChatTurn(role: .user, text: "hi")])))
+            check(ot == "H\u{e9}llo \u{1F30D} world" && oe == nil, "openai streaming over the mock", "\(ot) \(String(describing: oe))")
+            let ol = OpenAICompatibleClient(baseURL: base + "/oalength", model: "m", credential: .none)
+            let (lt, le2) = await collect(ol.streamChat(AIChatRequest(turns: [AIChatTurn(role: .user, text: "hi")])))
+            check(lt == "part" && le2 == .truncated, "openai stream: partial text then truncated", "\(lt) \(String(describing: le2))")
+            let bad = AnthropicClient(baseURL: base, model: "claude-opus-5-5", credential: .apiKey("sk-bad-key"))
+            let (_, be) = await collect(bad.streamChat(AIChatRequest(turns: [AIChatTurn(role: .user, text: "hi")])))
+            if case .http(let st, let msg)? = be { check(st == 401 && !msg.contains("sk-bad-key"), "stream HTTP error is redacted", msg) }
+            else { check(false, "stream HTTP error", "\(String(describing: be))") }
+            let redirect = OpenAICompatibleClient(baseURL: base + "/redirect", model: "m", credential: .none)
+            let (_, re) = await collect(redirect.streamChat(AIChatRequest(turns: [AIChatTurn(role: .user, text: "hi")])))
+            if case .http(let st, _)? = re { check(st == 302, "stream refuses redirects") } else { check(false, "stream refuses redirects", "\(String(describing: re))") }
+            let insecure = OpenAICompatibleClient(baseURL: "http://example.com/v1", model: "m", credential: .none)
+            let (_, ie) = await collect(insecure.streamChat(AIChatRequest(turns: [AIChatTurn(role: .user, text: "hi")])))
+            check(ie == .insecureEndpoint, "stream: http to a non-loopback host refused")
+            let cut = AnthropicClient(baseURL: base + "/cut", model: "claude-opus-5-5", credential: .apiKey("k"))
+            let (cutText, cutErr) = await collect(cut.streamChat(AIChatRequest(turns: [AIChatTurn(role: .user, text: "hi")])))
+            check(cutText == "part" && cutErr != nil, "stream ending without the terminal event is an error (partial text kept)", "\(cutText) \(String(describing: cutErr))")
+            let ctask = Task { await collect(ac.streamChat(AIChatRequest(turns: [AIChatTurn(role: .user, text: "hi")]))) }
+            ctask.cancel()
+            _ = await ctask.value
+            check(true, "stream: cancellation does not hang")
+
+            let md = AIMarkdown.blocks("# Title\n\nSome **bold** text\nsecond line\n\n- a\n- b\n  - nested\n\n1. one\n2) two\n\n```swift\nlet x = 1\n\nprint(x)\n```\n> quote\n---\nafter\n```\nunclosed")
+            check(md == [
+                .heading(level: 1, text: "Title"),
+                .paragraph("Some **bold** text\nsecond line"),
+                .list(ordered: false, start: 1, items: [AIMarkdownListItem(indent: 0, text: "a"), AIMarkdownListItem(indent: 0, text: "b"), AIMarkdownListItem(indent: 1, text: "nested")]),
+                .list(ordered: true, start: 1, items: [AIMarkdownListItem(indent: 0, text: "one"), AIMarkdownListItem(indent: 0, text: "two")]),
+                .code(language: "swift", text: "let x = 1\n\nprint(x)"),
+                .quote("quote"), .rule, .paragraph("after"),
+                .code(language: "", text: "unclosed"),
+            ], "markdown blocks", "\(md)")
+        }
+
         // MARK: Live (optional)
         section("Live Ollama")
         if live {

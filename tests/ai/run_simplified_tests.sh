@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="$ROOT/build/ai-tests"
 mkdir -p "$OUT"
 swiftc -O -o "$OUT/simplified" -module-name SimplifiedTests -parse-as-library \
-  "$ROOT/app/AI/AIProvider.swift" "$ROOT/app/AI/AIClient.swift" \
+  "$ROOT/app/AI/AIProvider.swift" "$ROOT/app/AI/AIClient.swift" "$ROOT/app/AI/AIChat.swift" \
   "$ROOT/app/AI/AnthropicClient.swift" "$ROOT/app/AI/OpenAICompatibleClient.swift" \
   "$ROOT"/app/AI/SimplifiedView/*.swift "$ROOT/tests/ai/simplified_tests.swift"
 LIVE=0

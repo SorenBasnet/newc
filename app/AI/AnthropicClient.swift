@@ -51,6 +51,34 @@ struct AnthropicClient: AIClient {
         return body
     }
 
+    func buildChatBody(_ r: AIChatRequest) -> [String: Any] {
+        var body: [String: Any] = [
+            "model": model,
+            "max_tokens": r.maxTokens,
+            "stream": true,
+            "messages": r.turns.map { ["role": $0.role.rawValue, "content": $0.text] },
+        ]
+        if !r.system.isEmpty { body["system"] = r.system }
+        if let e = r.effort, !e.isEmpty { body["output_config"] = ["effort": e] }
+        if Self.fallbackModels.contains(model) { body["fallbacks"] = "default" }
+        return body
+    }
+
+    func streamChat(_ r: AIChatRequest) -> AsyncThrowingStream<String, Error> {
+        do {
+            guard !model.isEmpty else { throw AIError.notConfigured("No model is selected. Pick one with Fetch models.") }
+            let url = try AIClientSupport.endpoint(baseURL, "v1/messages")
+            var req = try prepare(url, method: "POST")
+            req.setValue("text/event-stream", forHTTPHeaderField: "accept")
+            if Self.fallbackModels.contains(model) { req.setValue(Self.fallbackBeta, forHTTPHeaderField: "anthropic-beta") }
+            req.httpBody = try JSONSerialization.data(withJSONObject: buildChatBody(r))
+            return AIClientSupport.textStream(http: http, request: req, secrets: [credential.secret],
+                                              decoder: AnthropicStreamDecoder(secrets: [credential.secret]))
+        } catch {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
+    }
+
     func complete(_ r: AICompletionRequest) async throws -> AICompletion {
         guard !model.isEmpty else { throw AIError.notConfigured("No model is selected. Pick one with Fetch models.") }
         let url = try AIClientSupport.endpoint(baseURL, "v1/messages")

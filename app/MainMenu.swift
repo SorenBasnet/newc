@@ -43,6 +43,7 @@ enum MainMenu {
     private static func fileMenu(_ t: AnyObject) -> NSMenu {
         let m = NSMenu(title: "File")
         add(m, "New Tab", #selector(AppDelegate.newTab(_:)), "t", target: t)
+        add(m, "New AI Tab", #selector(AppDelegate.newAITab(_:)), "a", mods: [.command, .shift], target: t)
         add(m, "Open Location…", #selector(AppDelegate.openLocation(_:)), "l", target: t)
         m.addItem(.separator())
         add(m, "Close Tab", #selector(AppDelegate.closeTab(_:)), "w", target: t)
