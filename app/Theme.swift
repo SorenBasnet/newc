@@ -93,25 +93,3 @@ final class HoverView: ThemedView {
     override func mouseEntered(with event: NSEvent) { onEnter?() }
     override func mouseExited(with event: NSEvent) { onExit?() }
 }
-
-/// Click-through-to-action label (the slim address line). Never drags the window.
-final class ClickLabel: NSTextField {
-    var onClick: (() -> Void)?
-
-    init() {
-        super.init(frame: .zero)
-        isEditable = false
-        isSelectable = false
-        isBezeled = false
-        drawsBackground = false
-        lineBreakMode = .byTruncatingTail
-        alignment = .center
-        setAccessibilityRole(.button)
-        setAccessibilityLabel("Address. Activate to edit")
-    }
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    override var mouseDownCanMoveWindow: Bool { false }
-    override func mouseDown(with event: NSEvent) { onClick?() }
-    override func accessibilityPerformPress() -> Bool { onClick?(); return true }
-}
