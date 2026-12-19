@@ -30,17 +30,33 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
     // Focus look: slim address row at rest, full chrome revealed over the page on demand.
     private static let slimHeight: CGFloat = 30
     private let slimRow = HoverView(frame: .zero)
-    private let slimLabel = ClickLabel()
+    private let quietRow = QuietTabRow(frame: .zero)
     private let chrome = HoverView(frame: .zero)
     private let pageGuide = NSLayoutGuide()
     private var guideAtRest: NSLayoutConstraint!
     private var guideFull: NSLayoutConstraint!
+    /// Target state: true while the chrome is shown or on its way in.
     private var chromeVisible = false
+    /// Animated reveal amount, 0 (hidden) ... 1 (shown); drives alpha, slide and the quiet row fade.
+    private var chromeProgress: CGFloat = 0
+    private var animTimer: Timer?
+    private var animLink: AnyObject?   // CADisplayLink on macOS 14+ (synced to the display, 120 Hz on ProMotion)
+    private var animFrom: CGFloat = 0
+    private var animTarget: CGFloat = 0
+    private var animStart: CFTimeInterval = 0
+    private var animDuration: TimeInterval = 0
+    private var revealTimer: Timer?
+    private var suppressReveal = false   // set by a title click until the pointer leaves the row
+    private var revealEnteredAt: CFTimeInterval = 0
     private var focusInChrome = false
     private var responderObservation: NSKeyValueObservation?
     private var voiceOverObservation: NSKeyValueObservation?
     private var hideTimer: Timer?
-    private static let hideDelay: TimeInterval = 0.8
+    private static let hideDelay: TimeInterval = 0.35
+    private static let flashDuration: TimeInterval = 1.2
+    private static let revealIntent: TimeInterval = 0.1      // pointer must stay this long in the row
+    private static let revealDwellOnTitle: TimeInterval = 0.5 // longer over a title, so clicking one needs no reveal
+    private static let slideDistance: CGFloat = 9
     private var closedTabs: [(url: URL, index: Int)] = []
     private static let maxClosedTabs = 20
     /// Called when the History window should open a URL; set by the app delegate.
@@ -171,7 +187,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         chrome.translatesAutoresizingMaskIntoConstraints = false
         chrome.fill = Theme.chrome
         chrome.isHidden = true
-        chrome.alphaValue = 0
+        applyChrome(progress: 0)
         let hairline = ThemedView(frame: .zero)
         hairline.fill = Theme.raised
         hairline.translatesAutoresizingMaskIntoConstraints = false
@@ -180,11 +196,22 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         chrome.addSubview(hairline)
 
         slimRow.translatesAutoresizingMaskIntoConstraints = false
-        slimLabel.translatesAutoresizingMaskIntoConstraints = false
-        slimLabel.onClick = { [weak self] in self?.focusAddress(nil) }
-        slimRow.addSubview(slimLabel)
-        slimRow.onEnter = { [weak self] in self?.showChrome() }
-        slimRow.onExit = { [weak self] in self?.scheduleHide() }
+        quietRow.translatesAutoresizingMaskIntoConstraints = false
+        quietRow.onSelect = { [weak self] i in
+            guard let self else { return }
+            // Clicking a title means "no reveal": cancel the pending dwell and ignore the pointer
+            // until it leaves the row.
+            self.revealTimer?.invalidate()
+            self.revealTimer = nil
+            self.suppressReveal = true
+            self.select(i, focusPage: true)
+        }
+        slimRow.addSubview(quietRow)
+        slimRow.onEnter = { [weak self] in self?.scheduleReveal() }
+        slimRow.onExit = { [weak self] in
+            self?.suppressReveal = false
+            self?.revealTimer?.invalidate(); self?.revealTimer = nil; self?.scheduleHide()
+        }
         chrome.onEnter = { [weak self] in self?.showChrome() }
         chrome.onExit = { [weak self] in self?.scheduleHide() }
         // Keyboard focus anywhere in the chrome (address field, Full Keyboard Access on a button)
@@ -212,11 +239,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
             slimRow.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             slimRow.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             slimRow.heightAnchor.constraint(equalToConstant: BrowserWindowController.slimHeight),
-            // Clear of the traffic lights on the left (and symmetric on the right).
-            slimLabel.centerXAnchor.constraint(equalTo: slimRow.centerXAnchor),
-            slimLabel.centerYAnchor.constraint(equalTo: slimRow.centerYAnchor),
-            slimLabel.leadingAnchor.constraint(greaterThanOrEqualTo: slimRow.leadingAnchor, constant: 90),
-            slimLabel.trailingAnchor.constraint(lessThanOrEqualTo: slimRow.trailingAnchor, constant: -90),
+            quietRow.topAnchor.constraint(equalTo: slimRow.topAnchor),
+            quietRow.bottomAnchor.constraint(equalTo: slimRow.bottomAnchor),
+            quietRow.leadingAnchor.constraint(equalTo: slimRow.leadingAnchor),
+            quietRow.trailingAnchor.constraint(equalTo: slimRow.trailingAnchor),
             progress.topAnchor.constraint(equalTo: pageGuide.bottomAnchor),
             progress.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             progress.trailingAnchor.constraint(equalTo: content.trailingAnchor),
@@ -263,6 +289,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
             page.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             page.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
+        let hadTabs = !items.isEmpty   // the very first tab (launch) must not flash the chrome
         let pos = min(max(insertAt ?? items.count, 0), items.count)
         items.insert(item, at: pos)
         item.zoomObservation = item.tab.observe(\.zoomPercent) { [weak self, weak item] _, _ in
@@ -276,6 +303,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
             if pos <= activeIndex { activeIndex += 1 }
             refreshChrome()
         }
+        if hadTabs { flashChrome() }
         if focusAddress && activate {
             // New tab starts loading Google; show an empty, focused address bar meanwhile.
             addressField.forceText("")
@@ -350,9 +378,11 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
     /// Re-syncs everything that follows the active tab.
     private func refreshChrome(resetAddress: Bool = false) {
         tabStrip.update(items: items, selected: activeIndex)
+        quietRow.update(items.enumerated().map { i, t in
+            QuietTab(title: t.displayTitle, favicon: t.favicon, selected: i == activeIndex, crashed: t.isCrashed)
+        })
         guard let item = active else { return }
         window.title = item.displayTitle
-        updateSlimLabel(url: item.url)
         if resetAddress { addressField.forceText(item.url?.absoluteString ?? "") }
         backButton.isEnabled = item.tab.canGoBack
         forwardButton.isEnabled = item.tab.canGoForward
@@ -549,25 +579,51 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
     private func showChrome() {
         hideTimer?.invalidate()
         hideTimer = nil
+        revealTimer?.invalidate()
+        revealTimer = nil
         guard !chromeVisible else { return }
         chromeVisible = true
         chrome.isHidden = false
-        setChromeAlpha(1, completion: nil)
+        animateChrome(to: 1)
     }
 
-    private func scheduleHide() {
+    /// Hover reveal with intent: the pointer must stay in the row (longer over a title).
+    private func scheduleReveal() {
+        guard !suppressReveal else { return }
+        guard !chromeVisible else { showChrome(); return }
+        revealTimer?.invalidate()
+        revealEnteredAt = CACurrentMediaTime()
+        revealTimer = Timer.scheduledTimer(withTimeInterval: BrowserWindowController.revealIntent, repeats: false) { [weak self] _ in
+            self?.revealTimerFired()
+        }
+    }
+
+    private func revealTimerFired() {
+        revealTimer = nil
+        guard !chromeVisible, pointerInChromeRegion() else { return }
+        let overTitle = quietRow.isOverItem(windowPoint: window.mouseLocationOutsideOfEventStream)
+        let waited = CACurrentMediaTime() - revealEnteredAt
+        if overTitle, waited < BrowserWindowController.revealDwellOnTitle {
+            revealTimer = Timer.scheduledTimer(withTimeInterval: BrowserWindowController.revealDwellOnTitle - waited,
+                                               repeats: false) { [weak self] _ in self?.revealTimerFired() }
+            return
+        }
+        showChrome()
+    }
+
+    private func scheduleHide(after delay: TimeInterval = BrowserWindowController.hideDelay) {
         hideTimer?.invalidate()
         hideTimer = nil
         guard chromeVisible, !chromeForced else { return }
-        hideTimer = Timer.scheduledTimer(withTimeInterval: BrowserWindowController.hideDelay, repeats: false) { [weak self] _ in
+        hideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             self?.hideTimerFired()
         }
     }
 
-    /// Brief reveal (e.g. zoom changed), hides again like a hover reveal.
+    /// Brief reveal (tab opened/closed, zoom changed); hides again like a hover reveal.
     private func flashChrome() {
         showChrome()
-        scheduleHide()
+        scheduleHide(after: BrowserWindowController.flashDuration)
     }
 
     private func hideTimerFired() {
@@ -576,48 +632,80 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         // Tracking events can be missed (view occlusion, window changes): trust the pointer position.
         if pointerInChromeRegion() { scheduleHide(); return }
         chromeVisible = false
-        setChromeAlpha(0) { [weak self] in
-            if let self, !self.chromeVisible { self.chrome.isHidden = true }
-        }
+        animateChrome(to: 0)
     }
 
     private func pointerInChromeRegion() -> Bool {
         guard let content = window.contentView, window.isKeyWindow else { return false }
         let p = content.convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        return content.bounds.contains(p) && p.y >= content.bounds.height - chrome.frame.height
+        let height = chromeVisible ? chrome.frame.height : BrowserWindowController.slimHeight
+        return content.bounds.contains(p) && p.y >= content.bounds.height - height
     }
 
-    private func setChromeAlpha(_ alpha: CGFloat, completion: (() -> Void)?) {
+    /// Applies one reveal amount: fade + slide of the overlay, inverse fade of the quiet row.
+    /// The slide is a layer transform (hit-testing and layout never move), so the page is untouched.
+    private func applyChrome(progress p: CGFloat) {
+        chromeProgress = p
+        chrome.alphaValue = p
+        slimRow.alphaValue = 1 - p
+        quietRow.isHidden = p >= 1   // keep slimRow itself (hover tracking); hide the duplicate tab list from VoiceOver
+        chrome.layer?.transform = CATransform3DMakeTranslation(0, BrowserWindowController.slideDistance * (1 - p), 0)
+    }
+
+    /// Frame-driven animation from the CURRENT amount, so a reversal mid-way is continuous and
+    /// a stale completion can never hide a re-shown chrome (state is the single target).
+    private func animateChrome(to target: CGFloat) {
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            chrome.alphaValue = alpha
-            completion?()
+            stopChromeTicker()
+            animTarget = target
+            applyChrome(progress: target)
+            if target == 0 { chrome.isHidden = true }
             return
         }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
-            chrome.animator().alphaValue = alpha
-        }, completionHandler: completion)
+        if animTarget == target, chromeTickerRunning || chromeProgress == target { return }
+        animTarget = target
+        animFrom = chromeProgress
+        animStart = CACurrentMediaTime()
+        animDuration = (target > animFrom ? 0.18 : 0.2) * Double(abs(target - animFrom))
+        stopChromeTicker()
+        if animDuration <= 0 { finishChromeAnimation(); return }
+        if #available(macOS 14.0, *) {
+            let link = chrome.displayLink(target: self, selector: #selector(chromeLinkFired(_:)))
+            link.add(to: .main, forMode: .common)
+            animLink = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] t in
+                guard let self else { t.invalidate(); return }
+                self.stepChromeAnimation()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            animTimer = timer
+        }
     }
 
-    private func updateSlimLabel(url: URL?) {
-        let size: CGFloat = 12
-        let text = NSMutableAttributedString()
-        if let url, let host = url.host, !host.isEmpty {
-            let shown = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-            text.append(NSAttributedString(string: shown, attributes: [
-                .foregroundColor: Theme.text, .font: NSFont.systemFont(ofSize: size, weight: .medium)]))
-            var rest = url.path == "/" ? "" : url.path
-            if let q = url.query, !q.isEmpty { rest += "?" + q }
-            if !rest.isEmpty {
-                text.append(NSAttributedString(string: rest, attributes: [
-                    .foregroundColor: Theme.muted, .font: NSFont.systemFont(ofSize: size)]))
-            }
-        } else {
-            text.append(NSAttributedString(string: url?.absoluteString ?? "Search or enter address", attributes: [
-                .foregroundColor: Theme.muted, .font: NSFont.systemFont(ofSize: size)]))
-        }
-        slimLabel.attributedStringValue = text
-        slimLabel.toolTip = url?.absoluteString
+    @objc private func chromeLinkFired(_ link: AnyObject) { stepChromeAnimation() }
+
+    private var chromeTickerRunning: Bool { animTimer != nil || animLink != nil }
+
+    private func stopChromeTicker() {
+        animTimer?.invalidate(); animTimer = nil
+        if #available(macOS 14.0, *) { (animLink as? CADisplayLink)?.invalidate() }
+        animLink = nil
+    }
+
+    private func stepChromeAnimation() {
+        let t = min(1, (CACurrentMediaTime() - animStart) / animDuration)
+        // Ease-out when appearing; ease-in-out when leaving (starts gently, settles without a hard stop).
+        let eased = animTarget > animFrom ? 1 - pow(1 - t, 3)
+            : (t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2)
+        applyChrome(progress: animFrom + (animTarget - animFrom) * CGFloat(eased))
+        if t >= 1 { finishChromeAnimation() }
+    }
+
+    private func finishChromeAnimation() {
+        stopChromeTicker()
+        applyChrome(progress: animTarget)
+        if animTarget == 0 && !chromeVisible { chrome.isHidden = true }
     }
 
     func popoverDidClose(_ notification: Notification) { updateChromeMode() }
@@ -731,6 +819,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
             NSApp.terminate(nil)   // idempotent; also fine during quit
             return
         }
+        if removed.userClosed { flashChrome() }   // briefly show the strip (not on quit / download-tab cleanup)
         if i == activeIndex {
             if let r = restoreItem, let ri = items.firstIndex(where: { $0 === r }), !r.isClosing {
                 select(ri, focusPage: true)   // background tab closed: keep the user's tab
