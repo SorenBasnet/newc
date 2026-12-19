@@ -24,6 +24,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
     private let homepageField = NSTextField()
     private let homepageNote = NSTextField(labelWithString: "")
     private let enginePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let appearancePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let toolbarCheckbox = NSButton(checkboxWithTitle: "Always show toolbar", target: nil, action: nil)
     private let pathControl = NSPathControl()
     private let askCheckbox = NSButton(checkboxWithTitle: "Ask where to save each file", target: nil, action: nil)
     private let privacyNote = NSTextField(wrappingLabelWithString: "")
@@ -129,6 +131,13 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
         enginePopup.action = #selector(engineChanged)
         enginePopup.setAccessibilityLabel("Search engine")
 
+        for m in AppearanceMode.allCases { appearancePopup.addItem(withTitle: m.displayName) }
+        appearancePopup.target = self
+        appearancePopup.action = #selector(appearanceChanged)
+        appearancePopup.setAccessibilityLabel("Appearance")
+        toolbarCheckbox.target = self
+        toolbarCheckbox.action = #selector(toolbarChanged)
+
         pathControl.pathStyle = .standard
         pathControl.isEditable = false
         pathControl.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -145,6 +154,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
             [label("Homepage:"), homepageField],
             [NSGridCell.emptyContentView, homepageNote],
             [label("Search engine:"), enginePopup],
+            [label("Appearance:"), appearancePopup],
+            [NSGridCell.emptyContentView, toolbarCheckbox],
             [label("Downloads folder:"), pathRow],
             [NSGridCell.emptyContentView, askCheckbox],
         ])
@@ -157,6 +168,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
         enginePopup.setContentHuggingPriority(.required, for: .horizontal)
         grid.cell(for: enginePopup)?.xPlacement = .leading
         grid.cell(for: askCheckbox)?.xPlacement = .leading
+        appearancePopup.setContentHuggingPriority(.required, for: .horizontal)
+        grid.cell(for: appearancePopup)?.xPlacement = .leading
+        grid.cell(for: toolbarCheckbox)?.xPlacement = .leading
 
         let v = NSView()
         v.addSubview(grid)
@@ -169,9 +183,13 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
     }
 
     @objc private func loadPrefs() {
-        homepageField.stringValue = prefs.homepage.absoluteString
-        homepageNote.stringValue = ""
+        if homepageField.currentEditor() == nil {   // keep a half-typed homepage
+            homepageField.stringValue = prefs.homepage.absoluteString
+            homepageNote.stringValue = ""
+        }
         if let i = SearchEngine.allCases.firstIndex(of: prefs.searchEngine) { enginePopup.selectItem(at: i) }
+        if let i = AppearanceMode.allCases.firstIndex(of: prefs.appearance) { appearancePopup.selectItem(at: i) }
+        toolbarCheckbox.state = prefs.alwaysShowToolbar ? .on : .off
         pathControl.url = prefs.downloadDirectory
         askCheckbox.state = prefs.askWhereToSave ? .on : .off
     }
@@ -214,6 +232,13 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate,
         let i = enginePopup.indexOfSelectedItem
         if i >= 0 { prefs.searchEngine = SearchEngine.allCases[i] }
     }
+
+    @objc private func appearanceChanged() {
+        let i = appearancePopup.indexOfSelectedItem
+        if i >= 0 { prefs.appearance = AppearanceMode.allCases[i] }
+    }
+
+    @objc private func toolbarChanged() { prefs.alwaysShowToolbar = toolbarCheckbox.state == .on }
 
     @objc private func askChanged() { prefs.askWhereToSave = askCheckbox.state == .on }
 

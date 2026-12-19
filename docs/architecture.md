@@ -630,3 +630,13 @@ later native Ollama API can set `num_ctx` per request. This layer only enforces 
 ### Not in this task
 UI; page reading/outline building (A1); the plan cache; rendering the plan (the view is static HTML
 from newc's template, labels shown with an "AI" badge); the level setting UI.
+
+## UI theme: Focus
+
+Swift-only (`app/`); no bridge or CEF change is involved.
+
+- `app/Theme.swift`: dynamic `NSColor`s (`Theme.chrome`, `raised`, `text`, `muted`; light and dark values) plus `ThemedView`/`HoverView` helpers and `AppearanceMode`. Chrome reads colours only from here. CALayer colours are resolved with `Theme.cgColor(_:in:)` and re-applied in `viewDidChangeEffectiveAppearance`.
+- Window: `.fullSizeContentView`, transparent title bar, hidden title. The tab strip keeps a left inset for the traffic lights (8 pt in full screen).
+- Resting state: only a 30 pt slim row (host plus muted path, click to edit) and the thin load progress bar. The page starts below the slim row (`pageGuide`).
+- Reveal: the tab strip + toolbar is an overlay (fade, no animation under Reduce Motion) above the page, so the page does not reflow. Triggers: pointer enters the slim row or the chrome; the address field gets focus (⌘L, ⌘T); the find bar is open; a zoom change (brief). Hides ~0.8 s after the pointer leaves, once none of those hold (the pointer position is re-checked when the timer fires). While the find bar is open or "Always show toolbar" is on, the page is pushed below the chrome instead of overlaid. All shortcuts work while the chrome is hidden.
+- Preferences: `appearance` (`system` | `light` | `dark`, default `system`; applied as `NSApp.appearance`) and `alwaysShowToolbar` (Bool, default false). Both post `.preferencesDidChange`. UI: Settings > General, and View > Always Show Toolbar (⌘⇧L).

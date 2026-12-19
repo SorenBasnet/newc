@@ -46,6 +46,8 @@ final class Preferences {
         static let searchEngine = "newc.searchEngine"
         static let downloadDirectory = "newc.downloadDirectory"
         static let askWhereToSave = "newc.askWhereToSave"
+        static let appearance = "newc.appearance"
+        static let alwaysShowToolbar = "newc.alwaysShowToolbar"
     }
 
     private init() {}
@@ -85,5 +87,16 @@ final class Preferences {
     var askWhereToSave: Bool {
         get { defaults.bool(forKey: Key.askWhereToSave) }
         set { defaults.set(newValue, forKey: Key.askWhereToSave); changed() }
+    }
+
+    var appearance: AppearanceMode {
+        get { defaults.string(forKey: Key.appearance).flatMap(AppearanceMode.init(rawValue:)) ?? .system }
+        set { defaults.set(newValue.rawValue, forKey: Key.appearance); changed() }
+    }
+
+    /// Keeps the tab strip and toolbar visible instead of revealing them on hover (Focus look).
+    var alwaysShowToolbar: Bool {
+        get { defaults.bool(forKey: Key.alwaysShowToolbar) }
+        set { defaults.set(newValue, forKey: Key.alwaysShowToolbar); changed() }
     }
 }

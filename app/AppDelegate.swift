@@ -9,6 +9,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.mainMenu = MainMenu.build(target: self)
+        AppearanceMode.apply(Preferences.shared.appearance)
+        NotificationCenter.default.addObserver(forName: .preferencesDidChange, object: nil, queue: .main) { _ in
+            let wanted = Preferences.shared.appearance.nsAppearance
+            if NSApp.appearance?.name != wanted?.name { NSApp.appearance = wanted }
+        }
         BREngine.downloadDelegate = DownloadManager.shared
         browser = BrowserWindowController()
         NSApp.activate(ignoringOtherApps: true)
@@ -36,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func nextTab(_ sender: Any?) { browser?.showNextTab(sender) }
     @objc func previousTab(_ sender: Any?) { browser?.showPreviousTab(sender) }
     @objc func selectTabByNumber(_ sender: NSMenuItem) { browser?.selectTab(number: sender.tag) }
+
+    @objc func toggleAlwaysShowToolbar(_ sender: Any?) {
+        Preferences.shared.alwaysShowToolbar.toggle()
+    }
 
     @objc func showSettings(_ sender: Any?) { SettingsWindowController.shared.show() }
     @objc func showDownloads(_ sender: Any?) { browser?.showDownloads(sender) }
@@ -116,7 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             case #selector(closeTab(_:)): return NSApp.keyWindow?.styleMask.contains(.closable) ?? false
             case #selector(newTab(_:)), #selector(showSettings(_:)), #selector(showDownloads(_:)),
                  #selector(showHistory(_:)), #selector(reopenClosedTab(_:)), #selector(clearHistory(_:)),
-                 #selector(openHistoryItem(_:)):
+                 #selector(openHistoryItem(_:)), #selector(toggleAlwaysShowToolbar(_:)):
                 break   // fall through to the normal rules below
             case #selector(goBack(_:)), #selector(goForward(_:)), #selector(reloadPage(_:)), #selector(stopPage(_:)),
                  #selector(openLocation(_:)), #selector(nextTab(_:)), #selector(previousTab(_:)),
@@ -140,6 +149,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return b.hasTab
         case #selector(findNextMatch(_:)), #selector(findPreviousMatch(_:)): return b.hasTab
         case #selector(showSettings(_:)), #selector(showDownloads(_:)): return true
+        case #selector(toggleAlwaysShowToolbar(_:)):
+            item.state = Preferences.shared.alwaysShowToolbar ? .on : .off
+            return true
         case #selector(reopenClosedTab(_:)): return b.hasClosedTabs
         case #selector(openHistoryItem(_:)): return b.hasTab
         default: return true

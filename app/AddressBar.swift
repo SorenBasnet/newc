@@ -79,8 +79,35 @@ enum AddressNormalizer {
 #endif
 }
 
+/// Text cell with horizontal padding and vertical centring (the field draws its own pill).
+final class PaddedTextFieldCell: NSTextFieldCell {
+    private func padded(_ rect: NSRect) -> NSRect {
+        var r = rect.insetBy(dx: 10, dy: 0)
+        let f = font ?? .systemFont(ofSize: 13)
+        let h = ceil(f.ascender - f.descender + f.leading)
+        if r.height > h { r.origin.y += (r.height - h) / 2; r.size.height = h }
+        return r
+    }
+    override func drawingRect(forBounds rect: NSRect) -> NSRect { padded(super.drawingRect(forBounds: rect)) }
+    override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText,
+                         delegate: Any?, start selStart: Int, length selLength: Int) {
+        super.select(withFrame: padded(rect), in: controlView, editor: textObj, delegate: delegate,
+                     start: selStart, length: selLength)
+    }
+    override func edit(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText,
+                       delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: padded(rect), in: controlView, editor: textObj, delegate: delegate, event: event)
+    }
+}
+
 /// Address field: Enter navigates, Escape reverts to the current URL.
 final class AddressField: NSTextField {
+    override class var cellClass: AnyClass? { get { PaddedTextFieldCell.self } set {} }
+    /// Called when focus enters or leaves the field (the field editor may not have settled yet).
+    var onFocusChange: (() -> Void)?
+    /// Esc pressed while the text already equals the current URL: give focus back to the page.
+    var onEscapeWhenUnchanged: (() -> Void)?
+
     /// Returns false if the input could not be turned into a URL.
     var onSubmit: ((String) -> Bool)?
     /// Text to show when editing ends without submitting.
@@ -91,8 +118,18 @@ final class AddressField: NSTextField {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         delegate = self
-        placeholderString = "Search or enter address"
-        bezelStyle = .roundedBezel
+        placeholderAttributedString = NSAttributedString(
+            string: "Search or enter address",
+            attributes: [.foregroundColor: Theme.muted, .font: NSFont.systemFont(ofSize: 13)])
+        isBezeled = false
+        isBordered = false
+        drawsBackground = false
+        focusRingType = .none
+        font = .systemFont(ofSize: 13)
+        textColor = Theme.text
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        refreshPill()
         lineBreakMode = .byTruncatingTail
         usesSingleLineMode = true
         cell?.isScrollable = true
@@ -101,6 +138,19 @@ final class AddressField: NSTextField {
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func refreshPill() {
+        layer?.backgroundColor = Theme.cgColor(Theme.raised, in: effectiveAppearance)
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshPill()
+    }
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onFocusChange?() }
+        return ok
+    }
 
     func focusAndSelectAll() {
         window?.makeFirstResponder(self)
@@ -135,6 +185,7 @@ extension AddressField: NSTextFieldDelegate {
     func controlTextDidEndEditing(_ obj: Notification) {
         isEditing = false
         if !submitted { stringValue = currentText }
+        onFocusChange?()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
@@ -144,7 +195,7 @@ extension AddressField: NSTextFieldDelegate {
             if onSubmit?(stringValue) != true { submitted = false }
             return true
         case #selector(NSResponder.cancelOperation(_:)):
-            revert()
+            if stringValue == currentText { onEscapeWhenUnchanged?() } else { revert() }
             return true
         default:
             return false
