@@ -3,7 +3,7 @@ import AppKit
 /// Single browser window: tab strip, top bar (back/forward/reload-stop/address), progress, pages.
 /// Toolbar, address, progress, title and menu validation follow the ACTIVE tab; background
 /// tabs only update their own TabItem. All tab views stay in the hierarchy; inactive ones are hidden.
-final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, TabStripDelegate {
+final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelegate, BRTabDelegate, TabStripDelegate {
     let window: NSWindow
     private var items: [TabItem] = []
     private var activeIndex = -1
@@ -27,6 +27,20 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     private var findHeight: NSLayoutConstraint!
     private var findVisible = false
     private let zoomBadge = NSButton()
+    // Focus look: slim address row at rest, full chrome revealed over the page on demand.
+    private static let slimHeight: CGFloat = 30
+    private let slimRow = HoverView(frame: .zero)
+    private let slimLabel = ClickLabel()
+    private let chrome = HoverView(frame: .zero)
+    private let pageGuide = NSLayoutGuide()
+    private var guideAtRest: NSLayoutConstraint!
+    private var guideFull: NSLayoutConstraint!
+    private var chromeVisible = false
+    private var focusInChrome = false
+    private var responderObservation: NSKeyValueObservation?
+    private var voiceOverObservation: NSKeyValueObservation?
+    private var hideTimer: Timer?
+    private static let hideDelay: TimeInterval = 0.8
     private var closedTabs: [(url: URL, index: Int)] = []
     private static let maxClosedTabs = 20
     /// Called when the History window should open a URL; set by the app delegate.
@@ -34,10 +48,13 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
 
     override init() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
         window.title = "newc"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.backgroundColor = Theme.chrome
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.minSize = NSSize(width: 480, height: 320)
@@ -53,6 +70,9 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         NotificationCenter.default.addObserver(self, selector: #selector(syncAIMeaningOffer),
                                                name: .aiProvidersDidChange, object: nil)
         syncAIMeaningOffer()
+        NotificationCenter.default.addObserver(self, selector: #selector(prefsChanged),
+                                               name: .preferencesDidChange, object: nil)
+        updateChromeMode()
     }
 
     /// The "AI Meaning" context-menu item is offered only while a model is chosen.
@@ -102,6 +122,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         backButton.target = self; backButton.action = #selector(goBack(_:))
         forwardButton.target = self; forwardButton.action = #selector(goForward(_:))
         reloadButton.target = self; reloadButton.action = #selector(reloadOrStop(_:))
+        addressField.onEscapeWhenUnchanged = { [weak self] in self?.active?.tab.focus() }
         addressField.onSubmit = { [weak self] text in self?.submit(text) ?? false }
         addressField.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
@@ -145,29 +166,83 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         progress.setAccessibilityLabel("Page load progress")
         progress.translatesAutoresizingMaskIntoConstraints = false
 
-        content.addSubview(tabStrip)
-        content.addSubview(bar)
-        content.addSubview(progress)
+        // Full chrome (tab strip + toolbar) is an overlay above the page; at rest only the slim
+        // row shows and the page starts below it (pageGuide), so revealing never moves the page.
+        chrome.translatesAutoresizingMaskIntoConstraints = false
+        chrome.fill = Theme.chrome
+        chrome.isHidden = true
+        chrome.alphaValue = 0
+        let hairline = ThemedView(frame: .zero)
+        hairline.fill = Theme.raised
+        hairline.translatesAutoresizingMaskIntoConstraints = false
+        chrome.addSubview(tabStrip)
+        chrome.addSubview(bar)
+        chrome.addSubview(hairline)
+
+        slimRow.translatesAutoresizingMaskIntoConstraints = false
+        slimLabel.translatesAutoresizingMaskIntoConstraints = false
+        slimLabel.onClick = { [weak self] in self?.focusAddress(nil) }
+        slimRow.addSubview(slimLabel)
+        slimRow.onEnter = { [weak self] in self?.showChrome() }
+        slimRow.onExit = { [weak self] in self?.scheduleHide() }
+        chrome.onEnter = { [weak self] in self?.showChrome() }
+        chrome.onExit = { [weak self] in self?.scheduleHide() }
+        // Keyboard focus anywhere in the chrome (address field, Full Keyboard Access on a button)
+        // keeps it up. The field editor's responder changes asynchronously: look one tick later.
+        responderObservation = window.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.refreshFocusInChrome() }
+        }
+        voiceOverObservation = NSWorkspace.shared.observe(\.isVoiceOverEnabled) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.updateChromeMode() }
+        }
+
+        content.addLayoutGuide(pageGuide)
+        content.addSubview(slimRow)
         content.addSubview(findBar)
+        content.addSubview(progress)
+        content.addSubview(chrome)   // topmost: overlays page, find bar and progress
         findHeight = findBar.heightAnchor.constraint(equalToConstant: 0)
+        guideAtRest = pageGuide.heightAnchor.constraint(equalToConstant: BrowserWindowController.slimHeight)
+        guideFull = pageGuide.bottomAnchor.constraint(equalTo: chrome.bottomAnchor)
+        guideFull.isActive = false
         NSLayoutConstraint.activate([
+            pageGuide.topAnchor.constraint(equalTo: content.topAnchor),
+            guideAtRest,
+            slimRow.topAnchor.constraint(equalTo: content.topAnchor),
+            slimRow.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            slimRow.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            slimRow.heightAnchor.constraint(equalToConstant: BrowserWindowController.slimHeight),
+            // Clear of the traffic lights on the left (and symmetric on the right).
+            slimLabel.centerXAnchor.constraint(equalTo: slimRow.centerXAnchor),
+            slimLabel.centerYAnchor.constraint(equalTo: slimRow.centerYAnchor),
+            slimLabel.leadingAnchor.constraint(greaterThanOrEqualTo: slimRow.leadingAnchor, constant: 90),
+            slimLabel.trailingAnchor.constraint(lessThanOrEqualTo: slimRow.trailingAnchor, constant: -90),
+            progress.topAnchor.constraint(equalTo: pageGuide.bottomAnchor),
+            progress.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            progress.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            progress.heightAnchor.constraint(equalToConstant: 3),
             findBar.topAnchor.constraint(equalTo: progress.bottomAnchor),
             findBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             findBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             findHeight,
-            tabStrip.topAnchor.constraint(equalTo: content.topAnchor),
-            tabStrip.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            tabStrip.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            chrome.topAnchor.constraint(equalTo: content.topAnchor),
+            chrome.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            chrome.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            tabStrip.topAnchor.constraint(equalTo: chrome.topAnchor),
+            tabStrip.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
+            tabStrip.trailingAnchor.constraint(equalTo: chrome.trailingAnchor),
             tabStrip.heightAnchor.constraint(equalToConstant: TabStripView.height),
             bar.topAnchor.constraint(equalTo: tabStrip.bottomAnchor),
-            bar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            bar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            progress.topAnchor.constraint(equalTo: bar.bottomAnchor),
-            progress.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            progress.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            progress.heightAnchor.constraint(equalToConstant: 3),
+            bar.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: chrome.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: chrome.bottomAnchor),
+            hairline.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
+            hairline.trailingAnchor.constraint(equalTo: chrome.trailingAnchor),
+            hairline.bottomAnchor.constraint(equalTo: chrome.bottomAnchor),
+            hairline.heightAnchor.constraint(equalToConstant: 1),
         ])
-        window.initialFirstResponder = addressField
+        // No initial first responder: focusing the address bar at launch would hold the Focus
+        // chrome open. The page takes focus when the first tab is selected; ⌘L reaches the bar.
     }
 
     // MARK: Tab management
@@ -181,7 +256,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         let page = item.tab.view
         page.translatesAutoresizingMaskIntoConstraints = false
         page.isHidden = true
-        content.addSubview(page)
+        content.addSubview(page, positioned: .below, relativeTo: slimRow)
         NSLayoutConstraint.activate([
             page.topAnchor.constraint(equalTo: pageTop),
             page.leadingAnchor.constraint(equalTo: content.leadingAnchor),
@@ -193,6 +268,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         item.zoomObservation = item.tab.observe(\.zoomPercent) { [weak self, weak item] _, _ in
             guard let self, let item, item === self.active else { return }
             self.refreshChrome()
+            self.flashChrome()   // the zoom badge lives in the hidden toolbar: show it briefly
         }
         if activate {
             select(pos, focusPage: !focusAddress)
@@ -203,6 +279,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         if focusAddress && activate {
             // New tab starts loading Google; show an empty, focused address bar meanwhile.
             addressField.forceText("")
+            showChrome()
             addressField.focusAndSelectAll()
         }
         return item
@@ -275,6 +352,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         tabStrip.update(items: items, selected: activeIndex)
         guard let item = active else { return }
         window.title = item.displayTitle
+        updateSlimLabel(url: item.url)
         if resetAddress { addressField.forceText(item.url?.absoluteString ?? "") }
         backButton.isEnabled = item.tab.canGoBack
         forwardButton.isEnabled = item.tab.canGoForward
@@ -303,6 +381,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     @objc func reloadOrStop(_ sender: Any?) { (active?.isLoading ?? false) ? stop(sender) : reload(sender) }
     @objc func focusAddress(_ sender: Any?) {
         window.makeKeyAndOrderFront(nil)
+        showChrome()   // a hidden field cannot take focus
         addressField.focusAndSelectAll()
     }
     @objc func newTab(_ sender: Any?) { if !isRepeatingKey { addTab(url: homeURL, focusAddress: true) } }
@@ -365,6 +444,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         findVisible = true
         findBar.isHidden = false
         findHeight.constant = FindBar.height
+        updateChromeMode()
         findBar.focusField()
         if !findBar.text.isEmpty { findSearch(findBar.text) }
     }
@@ -382,6 +462,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         findBar.clearResult()
         findBar.isHidden = true
         findHeight.constant = 0
+        updateChromeMode()
     }
 
     private func findSearch(_ text: String) {
@@ -433,6 +514,118 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
     func tabStripDidRequestNewTab(_ strip: TabStripView) { newTab(nil) }
 
     // MARK: Window
+
+    // MARK: Focus chrome (reveal / hide)
+
+    private var alwaysShowToolbar: Bool { Preferences.shared.alwaysShowToolbar }
+    /// Chrome stays up while any of these holds; otherwise it hides after the pointer leaves.
+    private var chromeForced: Bool {
+        alwaysShowToolbar || findVisible || focusInChrome || NSWorkspace.shared.isVoiceOverEnabled
+            || permissionPopover != nil || downloadsPopover?.isShown == true
+    }
+
+    private func refreshFocusInChrome() {
+        var view = window.firstResponder as? NSView
+        if view == nil, let text = window.firstResponder as? NSText { view = text.delegate as? NSView }
+        let inChrome = view?.isDescendant(of: chrome) ?? false
+        guard inChrome != focusInChrome else { return }
+        focusInChrome = inChrome
+        updateChromeMode()
+    }
+
+    @objc private func prefsChanged() { updateChromeMode() }
+
+    /// Re-evaluates layout (overlay vs. page pushed down) and visibility after any trigger changed.
+    private func updateChromeMode() {
+        // Always-visible chrome and the find bar (which sits under the chrome) push the page down;
+        // only the transient hover/address reveal overlays it.
+        let pushed = alwaysShowToolbar || findVisible
+        NSLayoutConstraint.deactivate(pushed ? [guideAtRest] : [guideFull])
+        NSLayoutConstraint.activate(pushed ? [guideFull] : [guideAtRest])
+        slimRow.isHidden = alwaysShowToolbar
+        if chromeForced { showChrome() } else if chromeVisible { scheduleHide() }
+    }
+
+    private func showChrome() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+        guard !chromeVisible else { return }
+        chromeVisible = true
+        chrome.isHidden = false
+        setChromeAlpha(1, completion: nil)
+    }
+
+    private func scheduleHide() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+        guard chromeVisible, !chromeForced else { return }
+        hideTimer = Timer.scheduledTimer(withTimeInterval: BrowserWindowController.hideDelay, repeats: false) { [weak self] _ in
+            self?.hideTimerFired()
+        }
+    }
+
+    /// Brief reveal (e.g. zoom changed), hides again like a hover reveal.
+    private func flashChrome() {
+        showChrome()
+        scheduleHide()
+    }
+
+    private func hideTimerFired() {
+        hideTimer = nil
+        guard chromeVisible, !chromeForced else { return }
+        // Tracking events can be missed (view occlusion, window changes): trust the pointer position.
+        if pointerInChromeRegion() { scheduleHide(); return }
+        chromeVisible = false
+        setChromeAlpha(0) { [weak self] in
+            if let self, !self.chromeVisible { self.chrome.isHidden = true }
+        }
+    }
+
+    private func pointerInChromeRegion() -> Bool {
+        guard let content = window.contentView, window.isKeyWindow else { return false }
+        let p = content.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        return content.bounds.contains(p) && p.y >= content.bounds.height - chrome.frame.height
+    }
+
+    private func setChromeAlpha(_ alpha: CGFloat, completion: (() -> Void)?) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            chrome.alphaValue = alpha
+            completion?()
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.15
+            chrome.animator().alphaValue = alpha
+        }, completionHandler: completion)
+    }
+
+    private func updateSlimLabel(url: URL?) {
+        let size: CGFloat = 12
+        let text = NSMutableAttributedString()
+        if let url, let host = url.host, !host.isEmpty {
+            let shown = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            text.append(NSAttributedString(string: shown, attributes: [
+                .foregroundColor: Theme.text, .font: NSFont.systemFont(ofSize: size, weight: .medium)]))
+            var rest = url.path == "/" ? "" : url.path
+            if let q = url.query, !q.isEmpty { rest += "?" + q }
+            if !rest.isEmpty {
+                text.append(NSAttributedString(string: rest, attributes: [
+                    .foregroundColor: Theme.muted, .font: NSFont.systemFont(ofSize: size)]))
+            }
+        } else {
+            text.append(NSAttributedString(string: url?.absoluteString ?? "Search or enter address", attributes: [
+                .foregroundColor: Theme.muted, .font: NSFont.systemFont(ofSize: size)]))
+        }
+        slimLabel.attributedStringValue = text
+        slimLabel.toolTip = url?.absoluteString
+    }
+
+    func popoverDidClose(_ notification: Notification) { updateChromeMode() }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { tabStrip.leadingInset = 78 }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { tabStrip.leadingInset = 8 }
+    func windowWillEnterFullScreen(_ notification: Notification) { tabStrip.leadingInset = 8 }
+    func windowDidExitFullScreen(_ notification: Notification) { tabStrip.leadingInset = 78 }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         AIMeaningPopover.closeCurrent()
@@ -622,6 +815,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         permissionPopover?.close()
         permissionPopover = nil
         shownPermissionId = nil
+        updateChromeMode()
     }
 
     /// Shows the oldest queued request of the ACTIVE tab, anchored under the address bar.
@@ -644,6 +838,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         let popover = NSPopover()
         popover.behavior = .applicationDefined   // stays until answered or the tab changes
         popover.contentViewController = vc
+        showChrome()
         popover.show(relativeTo: addressField.bounds, of: addressField, preferredEdge: .maxY)
         permissionPopover = popover
         shownPermissionId = request.requestId
@@ -655,8 +850,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         if let p = downloadsPopover, p.isShown { p.close(); return }
         let popover = NSPopover()
         popover.behavior = .transient
+        popover.delegate = self
         popover.contentViewController = DownloadsViewController()
         let anchor: NSView = downloadsButton.isHidden ? addressField : downloadsButton
+        showChrome()
         popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
         downloadsPopover = popover
     }
@@ -720,6 +917,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, BRTabDelegate, 
         }
         if mods == [.command, .shift] {
             if chars == "t" { return run { reopenClosedTab(nil) } }
+            if chars == "l" { return run { Preferences.shared.alwaysShowToolbar.toggle() } }
             if event.keyCode == 24 { zoomIn(nil); return true }   // ⌘+
             switch event.keyCode {
             case 30: return run { showNextTab(nil) }       // ]

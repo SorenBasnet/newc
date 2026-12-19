@@ -83,7 +83,7 @@ final class TabView: NSView {
             iconView.contentTintColor = .systemOrange
         } else {
             iconView.image = item.favicon ?? TabView.globe
-            iconView.contentTintColor = item.favicon == nil ? .secondaryLabelColor : nil
+            iconView.contentTintColor = item.favicon == nil ? Theme.muted : nil
         }
         iconView.isHidden = item.isLoading
         if item.isLoading { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
@@ -105,15 +105,18 @@ final class TabView: NSView {
         iconLeading.isActive = !centered
         iconCenter.isActive = centered
         closeButton.isHidden = !(isSelected || (isHovered && !isCompact))
-        titleLabel.textColor = isSelected ? .labelColor : .secondaryLabelColor
+        titleLabel.textColor = isSelected ? Theme.text : Theme.muted
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let color: NSColor = isSelected ? .controlBackgroundColor
-                : (isHovered ? NSColor.labelColor.withAlphaComponent(0.08) : .clear)
+            let color: NSColor = isSelected ? Theme.raised
+                : (isHovered ? Theme.raised.withAlphaComponent(0.6) : .clear)
             layer?.backgroundColor = color.cgColor
         }
     }
 
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refreshState() }
+
+    // A click on a tab must never drag the window (the strip sits in the title bar area).
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -156,6 +159,8 @@ final class TabStripView: NSView {
     private static let minSelectedWidth: CGFloat = 72
     private static let maxTabWidth: CGFloat = 240
     private var tabViews: [TabView] = []
+    /// Room kept free on the left (traffic-light buttons); 8 in full screen.
+    var leadingInset: CGFloat = 78 { didSet { needsLayout = true } }
     private let plusButton = NSButton()
 
     override init(frame: NSRect) {
@@ -205,7 +210,7 @@ final class TabStripView: NSView {
         // "+" is pinned to the right and never overlaps tabs.
         plusButton.frame = NSRect(x: bounds.width - plusSize - margin,
                                   y: (bounds.height - plusSize) / 2, width: plusSize, height: plusSize)
-        let avail = max(0, bounds.width - 2 * margin - plusSize - 4)
+        let avail = max(0, bounds.width - leadingInset - margin - plusSize - 4)
         let n = tabViews.count
         guard n > 0 else { return }
         let sel = tabViews.firstIndex { $0.isSelected }
@@ -229,7 +234,7 @@ final class TabStripView: NSView {
             }
             visible.insert(sel)
         }
-        var x = margin
+        var x = leadingInset
         for (i, v) in tabViews.enumerated() {
             v.isHidden = !visible.contains(i)
             guard visible.contains(i) else { continue }
@@ -241,7 +246,7 @@ final class TabStripView: NSView {
 
     private func refreshBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.backgroundColor = Theme.chrome.cgColor
         }
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refreshBackground() }

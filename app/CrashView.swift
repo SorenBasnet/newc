@@ -23,15 +23,15 @@ final class CrashView: NSView {
 
         icon.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 44, weight: .regular)
-        icon.contentTintColor = .secondaryLabelColor
+        icon.contentTintColor = Theme.muted
         icon.setAccessibilityElement(false)
 
         heading.stringValue = message
         heading.font = .systemFont(ofSize: 20, weight: .semibold)
-        heading.textColor = .labelColor
+        heading.textColor = Theme.text
         heading.alignment = .center
         detail.font = .systemFont(ofSize: 13)
-        detail.textColor = .secondaryLabelColor
+        detail.textColor = Theme.muted
         detail.alignment = .center
 
         reloadButton.bezelStyle = .rounded
@@ -64,9 +64,13 @@ final class CrashView: NSView {
     @objc private func reloadClicked() { onReload?() }
 
     override func updateLayer() {
-        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        layer?.backgroundColor = Theme.cgColor(Theme.chrome, in: effectiveAppearance)
     }
     override var wantsUpdateLayer: Bool { true }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
     // Swallow clicks so they never reach the dead page underneath.
     override func mouseDown(with event: NSEvent) {}
 }

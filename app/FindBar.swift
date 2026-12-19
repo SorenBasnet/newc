@@ -22,7 +22,7 @@ final class FindBar: NSView, NSTextFieldDelegate {
         field.translatesAutoresizingMaskIntoConstraints = false
         field.widthAnchor.constraint(equalToConstant: 240).isActive = true
 
-        resultLabel.textColor = .secondaryLabelColor
+        resultLabel.textColor = Theme.muted
         resultLabel.font = .systemFont(ofSize: 12)
         resultLabel.setAccessibilityLabel("Find results")
         resultLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -59,6 +59,15 @@ final class FindBar: NSView, NSTextFieldDelegate {
         b.toolTip = label
         b.setAccessibilityLabel(label)
         return b
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.backgroundColor = Theme.cgColor(Theme.chrome, in: effectiveAppearance)
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 
     func focusField() {

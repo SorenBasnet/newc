@@ -74,6 +74,8 @@ enum MainMenu {
         add(m, "Reload", #selector(AppDelegate.reloadPage(_:)), "r", target: t)
         add(m, "Stop", #selector(AppDelegate.stopPage(_:)), ".", target: t)
         m.addItem(.separator())
+        add(m, "Always Show Toolbar", #selector(AppDelegate.toggleAlwaysShowToolbar(_:)), "l", mods: [.command, .shift], target: t)
+        m.addItem(.separator())
         add(m, "Zoom In", #selector(AppDelegate.zoomIn(_:)), "=", target: t)
         add(m, "Zoom Out", #selector(AppDelegate.zoomOut(_:)), "-", target: t)
         add(m, "Actual Size", #selector(AppDelegate.zoomReset(_:)), "0", target: t)
