@@ -8,7 +8,7 @@ rm -f "$OUT/requests.jsonl" "$OUT/server.out"
 touch "$OUT/requests.jsonl"
 
 swiftc -O -o "$OUT/harness" -module-name AIHarness -parse-as-library \
-  "$ROOT/app/AI/AIProvider.swift" "$ROOT/app/AI/AIClient.swift" \
+  "$ROOT/app/AI/AIProvider.swift" "$ROOT/app/AI/AIClient.swift" "$ROOT/app/AI/AIChat.swift" \
   "$ROOT/app/AI/AnthropicClient.swift" "$ROOT/app/AI/OpenAICompatibleClient.swift" \
   "$ROOT/app/AI/AICredentialStore.swift" "$ROOT/app/AI/AIProviderStore.swift" \
   "$ROOT/app/AI/AIService.swift" "$ROOT/tests/ai/harness.swift"

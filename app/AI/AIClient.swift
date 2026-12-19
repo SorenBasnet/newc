@@ -22,6 +22,26 @@ struct AICompletion: Equatable {
 protocol AIClient {
     func listModels() async throws -> [String]
     func complete(_ request: AICompletionRequest) async throws -> AICompletion
+    /// Chat answer as text chunks (SSE streaming). The default implementation answers in one chunk.
+    func streamChat(_ request: AIChatRequest) -> AsyncThrowingStream<String, Error>
+}
+
+extension AIClient {
+    func streamChat(_ request: AIChatRequest) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { cont in
+            let task = Task {
+                do {
+                    let last = request.turns.last(where: { $0.role == .user })?.text ?? ""
+                    let out = try await complete(AICompletionRequest(system: request.system, userText: last,
+                                                                    maxTokens: request.maxTokens, effort: request.effort,
+                                                                    reasoningEffort: request.reasoningEffort))
+                    cont.yield(out.text)
+                    cont.finish()
+                } catch { cont.finish(throwing: error) }
+            }
+            cont.onTermination = { _ in task.cancel() }
+        }
+    }
 }
 
 /// The secret a client sends. `bearer` is an OAuth access token.
@@ -165,7 +185,27 @@ final class AIHTTP {
         return (data, http)
     }
 
-    private static func map(_ e: URLError, url: URL) -> AIError {
+    /// Like `data(for:)` but returns the response head and a byte stream (for SSE). Same policy:
+    /// https (or loopback http), no redirects. Non-2xx bodies are read by the caller.
+    func bytes(for request: URLRequest, httpsOnly: Bool = false) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+        guard let url = request.url else { throw AIError.insecureEndpoint }
+        if httpsOnly { try AIEndpointPolicy.checkHTTPS(url) } else { try AIEndpointPolicy.check(url) }
+        let bytes: URLSession.AsyncBytes, response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request)
+        } catch let e as URLError {
+            throw Self.map(e, url: url)
+        } catch is CancellationError {
+            throw AIError.cancelled
+        }
+        guard let http = response as? HTTPURLResponse else { throw AIError.invalidResponse("not an HTTP response") }
+        if (300..<400).contains(http.statusCode) {
+            throw AIError.http(status: http.statusCode, message: "The server tried to redirect the request. Redirects are refused to protect your key.")
+        }
+        return (bytes, http)
+    }
+
+    static func map(_ e: URLError, url: URL) -> AIError {
         if e.code == .cancelled { return .cancelled }
         let local = AIEndpointPolicy.isLoopback(url)
         switch e.code {

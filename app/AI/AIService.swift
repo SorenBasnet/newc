@@ -505,3 +505,18 @@ extension AIService {
         return AIMeaning(text: answer, model: p.model)
     }
 }
+
+// MARK: - AI mode chat (docs/architecture.md "AI mode tab")
+
+extension AIService {
+    /// Streams an answer to the conversation. Only the typed turns are sent (no page content).
+    func chat(turns: [AIChatTurn], using p: AIProviderConfig) async throws -> AsyncThrowingStream<String, Error> {
+        let c = try await client(for: p)
+        let request = AIChatRequest(system: AIChatHistory.systemPrompt(),
+                                    turns: AIChatHistory.trimmed(turns),
+                                    maxTokens: 4096,
+                                    effort: p.kind == .anthropic ? "low" : nil,
+                                    reasoningEffort: Self.skipsThinking(p) ? "none" : nil)
+        return c.streamChat(request)
+    }
+}

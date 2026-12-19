@@ -36,6 +36,30 @@ struct OpenAICompatibleClient: AIClient {
         return body
     }
 
+    func buildChatBody(_ r: AIChatRequest, host: String?) -> [String: Any] {
+        var messages: [[String: String]] = []
+        if !r.system.isEmpty { messages.append(["role": "system", "content": r.system]) }
+        messages += r.turns.map { ["role": $0.role.rawValue, "content": $0.text] }
+        var body: [String: Any] = ["model": model, "messages": messages, "stream": true]
+        body[host?.lowercased() == "api.openai.com" ? "max_completion_tokens" : "max_tokens"] = r.maxTokens
+        if let e = r.reasoningEffort, !e.isEmpty { body["reasoning_effort"] = e }
+        return body
+    }
+
+    func streamChat(_ r: AIChatRequest) -> AsyncThrowingStream<String, Error> {
+        do {
+            guard !model.isEmpty else { throw AIError.notConfigured("No model is selected. Pick one with Fetch models.") }
+            let url = try AIClientSupport.endpoint(baseURL, "chat/completions")
+            var req = prepare(url, method: "POST")
+            req.setValue("text/event-stream", forHTTPHeaderField: "accept")
+            req.httpBody = try JSONSerialization.data(withJSONObject: buildChatBody(r, host: url.host))
+            return AIClientSupport.textStream(http: http, request: req, secrets: [credential.secret],
+                                              decoder: OpenAIStreamDecoder(secrets: [credential.secret]))
+        } catch {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
+    }
+
     func complete(_ r: AICompletionRequest) async throws -> AICompletion {
         guard !model.isEmpty else { throw AIError.notConfigured("No model is selected. Pick one with Fetch models.") }
         let url = try AIClientSupport.endpoint(baseURL, "chat/completions")

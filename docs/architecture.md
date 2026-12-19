@@ -631,6 +631,24 @@ later native Ollama API can set `num_ctx` per request. This layer only enforces 
 UI; page reading/outline building (A1); the plan cache; rendering the plan (the view is static HTML
 from newc's template, labels shown with an "AI" badge); the level setting UI.
 
+## AI mode tab (Swift only; no bridge, no CEF)
+
+A tab kind that shows a native chat instead of a page. No CEF process is created for it.
+
+- **Two buttons** (top right, same position in the resting slim row and in the revealed tab strip): "+" opens a new web tab (⌘T), the sparkles button opens a new AI tab (File > New AI Tab, ⌘⇧A). Clicking them never drags the window and never waits for the hover reveal.
+- **Tab kinds:** `TabItem` holds either a web `BRTab` (`tab`) or a chat (`chat: AIChatViewController`), never both. `item.tab == nil` means "AI tab"; every web-only path (navigate, back/forward, reload, zoom, find, devtools, permissions, downloads, crash view, history, Reopen Closed Tab) treats it as a no-op. An AI tab is not recorded in history or in recently closed tabs; its conversation is in memory only and is discarded when the tab closes.
+- **Address bar on an AI tab** is empty; submitting an address turns this same tab (same index) into a web tab: the chat is discarded and a `BRTab` is created in place.
+- **Chat view** (`app/AI/Chat/`): a container (conversation column, input, empty/connect states) with room for a sidebar or sections later ("Recipes" is NOT part of this). Empty state: greeting with the input in the middle; after the first message the input docks to the bottom. Column max ~720 pt. User messages: right-aligned bubble (`Theme.raised`). Assistant answers: plain text with Markdown (bold, italics, inline code, code blocks, lists, headings, links) rendered natively; the model's text is never executed and never rendered as HTML. Links open only when `http`/`https`, in a new web tab.
+- **No model connected: the AI tab does nothing** except offer "Connect an AI model" (opens Settings > AI). Nothing is sent anywhere without a connected model. Only what the user types in the chat is sent; no page content.
+- **Streaming** (Foundation-only, `app/AI/AIChat.swift`): `AIClient.streamChat(_:) -> AsyncThrowingStream<String, Error>`.
+  - `AIChatRequest` = system prompt + `[AIChatTurn]` (user/assistant) + max tokens (4096) + the same effort/thinking settings as `complete()`.
+  - Anthropic: `POST /v1/messages` with `stream: true`; text comes from `content_block_delta` events with a `text_delta`; `message_delta.stop_reason` `refusal` / `max_tokens` end with `.refused` / `.truncated`; an `error` event ends with `.http`.
+  - OpenAI-compatible: `POST /chat/completions` with `stream: true`; text comes from `choices[0].delta.content`; `[DONE]` ends the stream.
+  - Both go through the hardened `AIHTTP` session (ephemeral, redirects refused, https except loopback) via `AIHTTP.bytes(for:)`. `SSEParser` splits on whole lines of bytes, so a multibyte UTF-8 character split across network chunks is decoded correctly.
+  - `AIChatHistory.trimmed` keeps the most recent turns within about 40 000 characters, always including the latest message, starting at a user turn.
+  - Stop cancels the task (the partial answer stays). Errors show inline under the message with Retry.
+- System prompt: a helpful assistant inside the newc browser, answer in Markdown, today's date.
+
 ## UI theme: Focus
 
 Swift-only (`app/`); no bridge or CEF change is involved.

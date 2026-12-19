@@ -93,3 +93,34 @@ final class HoverView: ThemedView {
     override func mouseEntered(with event: NSEvent) { onEnter?() }
     override func mouseExited(with event: NSEvent) { onExit?() }
 }
+
+/// Borderless 24 pt icon button for the top-right "+" buttons. Never drags the window.
+final class ChromeIconButton: NSButton {
+    static let size: CGFloat = 24
+    private var tracking: NSTrackingArea?
+
+    init(symbol: String, label: String, toolTip tip: String) {
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.size, height: Self.size))
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        isBordered = false
+        imagePosition = .imageOnly
+        contentTintColor = Theme.muted
+        toolTip = tip
+        setAccessibilityLabel(label)
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+    override func mouseEntered(with event: NSEvent) { contentTintColor = Theme.text }
+    override func mouseExited(with event: NSEvent) { contentTintColor = Theme.muted }
+}

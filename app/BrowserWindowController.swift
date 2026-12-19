@@ -31,6 +31,9 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
     private static let slimHeight: CGFloat = 30
     private let slimRow = HoverView(frame: .zero)
     private let quietRow = QuietTabRow(frame: .zero)
+    // Same size and position as the strip's buttons, so nothing jumps during the reveal cross-fade.
+    private let slimPlus = ChromeIconButton(symbol: "plus", label: "New Tab", toolTip: "New Tab (\u{2318}T)")
+    private let slimAI = ChromeIconButton(symbol: "sparkles", label: "New AI Tab", toolTip: "New AI Tab (\u{21E7}\u{2318}A)")
     private let chrome = HoverView(frame: .zero)
     private let pageGuide = NSLayoutGuide()
     private var guideAtRest: NSLayoutConstraint!
@@ -62,6 +65,17 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
     /// Called when the History window should open a URL; set by the app delegate.
     var hasClosedTabs: Bool { !closedTabs.isEmpty }
 
+    /// Smallest remembered window size still worth restoring; anything smaller opens at the default.
+    private static let comfortableMin = NSSize(width: 1000, height: 640)
+
+    /// Default window: most of the screen (85% wide, 90% tall, capped at 1600×1100), centred.
+    private static func defaultFrame(on screen: NSScreen?) -> NSRect {
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let w = min(1600, max(min(visible.width, comfortableMin.width), floor(visible.width * 0.85)))
+        let h = min(1100, max(min(visible.height, comfortableMin.height), floor(visible.height * 0.9)))
+        return NSRect(x: visible.midX - w / 2, y: visible.midY - h / 2, width: w, height: h).integral
+    }
+
     override init() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -74,10 +88,14 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.minSize = NSSize(width: 480, height: 320)
-        window.setFrameAutosaveName("newc.mainWindow")
+        let restored = window.setFrameAutosaveName("newc.mainWindow")
+            && window.setFrameUsingName("newc.mainWindow")
 
         buildLayout()
-        window.center()
+        // Open big enough to browse comfortably: a remembered size is kept unless it is cramped.
+        if !restored || window.frame.width < Self.comfortableMin.width || window.frame.height < Self.comfortableMin.height {
+            window.setFrame(Self.defaultFrame(on: window.screen ?? NSScreen.main), display: false)
+        }
         window.makeKeyAndOrderFront(nil)
         addTab(url: homeURL, focusAddress: false)
         NotificationCenter.default.addObserver(self, selector: #selector(downloadsChanged(_:)),
@@ -138,7 +156,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         backButton.target = self; backButton.action = #selector(goBack(_:))
         forwardButton.target = self; forwardButton.action = #selector(goForward(_:))
         reloadButton.target = self; reloadButton.action = #selector(reloadOrStop(_:))
-        addressField.onEscapeWhenUnchanged = { [weak self] in self?.active?.tab.focus() }
+        addressField.onEscapeWhenUnchanged = { [weak self] in self?.active?.focusContent() }
         addressField.onSubmit = { [weak self] text in self?.submit(text) ?? false }
         addressField.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
@@ -207,6 +225,13 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
             self.select(i, focusPage: true)
         }
         slimRow.addSubview(quietRow)
+        slimRow.addSubview(slimPlus)
+        slimRow.addSubview(slimAI)
+        for (button, action) in [(slimPlus, #selector(slimNewTab)), (slimAI, #selector(slimNewAITab))] {
+            button.target = self
+            button.action = action
+            button.translatesAutoresizingMaskIntoConstraints = false
+        }
         slimRow.onEnter = { [weak self] in self?.scheduleReveal() }
         slimRow.onExit = { [weak self] in
             self?.suppressReveal = false
@@ -239,6 +264,14 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
             slimRow.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             slimRow.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             slimRow.heightAnchor.constraint(equalToConstant: BrowserWindowController.slimHeight),
+            slimAI.trailingAnchor.constraint(equalTo: slimRow.trailingAnchor, constant: -TabStripView.buttonMargin),
+            slimAI.topAnchor.constraint(equalTo: slimRow.topAnchor, constant: floor((TabStripView.height - ChromeIconButton.size) / 2)),
+            slimAI.widthAnchor.constraint(equalToConstant: ChromeIconButton.size),
+            slimAI.heightAnchor.constraint(equalToConstant: ChromeIconButton.size),
+            slimPlus.trailingAnchor.constraint(equalTo: slimAI.leadingAnchor, constant: -TabStripView.buttonGap),
+            slimPlus.topAnchor.constraint(equalTo: slimAI.topAnchor),
+            slimPlus.widthAnchor.constraint(equalToConstant: ChromeIconButton.size),
+            slimPlus.heightAnchor.constraint(equalToConstant: ChromeIconButton.size),
             quietRow.topAnchor.constraint(equalTo: slimRow.topAnchor),
             quietRow.bottomAnchor.constraint(equalTo: slimRow.bottomAnchor),
             quietRow.leadingAnchor.constraint(equalTo: slimRow.leadingAnchor),
@@ -277,9 +310,30 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
     /// emptied, focused and the page is not focused, so the user can type straight away.
     @discardableResult
     private func addTab(url: URL, focusAddress: Bool, at insertAt: Int? = nil, activate: Bool = true) -> TabItem? {
-        guard let content = window.contentView else { return nil }
-        let item = TabItem(tab: BRTab(url: url, delegate: self))
-        let page = item.tab.view
+        guard window.contentView != nil else { return nil }
+        return insert(TabItem(tab: BRTab(url: url, delegate: self)), focusAddress: focusAddress, at: insertAt, activate: activate)
+    }
+
+    /// Adds an AI tab (native chat, no page, no CEF process) and selects it.
+    @discardableResult
+    private func addAITab(at insertAt: Int? = nil) -> TabItem? {
+        guard window.contentView != nil else { return nil }
+        let chat = AIChatViewController()
+        let item = TabItem(chat: chat)
+        wire(chat, of: item)
+        return insert(item, focusAddress: false, at: insertAt, activate: true)
+    }
+
+    private func wire(_ chat: AIChatViewController, of item: TabItem) {
+        chat.onTitleChange = { [weak self] in self?.refreshChrome() }
+        chat.onOpenLink = { [weak self] url in self?.openInNewTab(url) }
+        chat.onOpenSettings = { SettingsWindowController.shared.showAI(selecting: nil) }
+    }
+
+    /// Puts the item's content view under the chrome, pinned below the slim row/find bar.
+    private func installContent(of item: TabItem) {
+        guard let content = window.contentView else { return }
+        let page = item.contentView
         page.translatesAutoresizingMaskIntoConstraints = false
         page.isHidden = true
         content.addSubview(page, positioned: .below, relativeTo: slimRow)
@@ -289,14 +343,20 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
             page.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             page.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
+        if let tab = item.tab {
+            item.zoomObservation = tab.observe(\.zoomPercent) { [weak self, weak item] _, _ in
+                guard let self, let item, item === self.active else { return }
+                self.refreshChrome()
+                self.flashChrome()   // the zoom badge lives in the hidden toolbar: show it briefly
+            }
+        }
+    }
+
+    private func insert(_ item: TabItem, focusAddress: Bool, at insertAt: Int?, activate: Bool) -> TabItem {
+        installContent(of: item)
         let hadTabs = !items.isEmpty   // the very first tab (launch) must not flash the chrome
         let pos = min(max(insertAt ?? items.count, 0), items.count)
         items.insert(item, at: pos)
-        item.zoomObservation = item.tab.observe(\.zoomPercent) { [weak self, weak item] _, _ in
-            guard let self, let item, item === self.active else { return }
-            self.refreshChrome()
-            self.flashChrome()   // the zoom badge lives in the hidden toolbar: show it briefly
-        }
         if activate {
             select(pos, focusPage: !focusAddress)
         } else {
@@ -313,6 +373,27 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         return item
     }
 
+    /// Navigates `item` to `url`. An AI tab becomes a web tab in place (same index); its chat is discarded.
+    private func navigate(_ item: TabItem, to url: URL) {
+        if let chat = item.chat {
+            chat.teardown()
+            chat.view.removeFromSuperview()
+            item.chat = nil
+            item.favicon = nil
+            item.title = ""
+            item.isLoading = true
+            item.tab = BRTab(url: url, delegate: self)
+            installContent(of: item)
+            item.contentView.isHidden = item !== active
+            refreshChrome(resetAddress: true)
+            item.focusContent()
+            return
+        }
+        clearCrash(item)
+        item.tab?.navigate(to: url)
+        item.tab?.focus()
+    }
+
     private func select(_ index: Int, focusPage: Bool, keepRestore: Bool = false) {
         guard items.indices.contains(index) else { return }
         if !keepRestore { restoreItem = nil }   // any other selection is the user's choice
@@ -321,11 +402,11 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         if index != activeIndex { closePermissionPopover(); AIMeaningPopover.closeCurrent() }   // prompts belong to their tab; queued ones stay
         activeIndex = index
         for (i, item) in items.enumerated() {
-            item.tab.view.isHidden = i != index
+            item.contentView.isHidden = i != index
             item.crashView?.isHidden = i != index
         }
         refreshChrome(resetAddress: true)
-        if focusPage { items[index].tab.focus() }
+        if focusPage { items[index].focusContent() }
         showNextPermissionPrompt()
     }
 
@@ -343,7 +424,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
             return
         }
         if !automatic {
-            let running = DownloadManager.shared.activeDownloads(for: item.tab)
+            let running = item.tab.map { DownloadManager.shared.activeDownloads(for: $0) } ?? []
             if !running.isEmpty {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
@@ -363,6 +444,14 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
             NSApp.terminate(nil)
             return
         }
+        if item.tab == nil {
+            // AI tab: no page, no beforeunload. Remove it without selecting it first, so the
+            // active tab's find bar and popovers are not disturbed.
+            item.isClosing = true
+            item.userClosed = !automatic
+            removeItem(at: index)
+            return
+        }
         // Show the tab first so a beforeunload sheet appears over the right page.
         if index != activeIndex {
             let previous = (active?.isClosing ?? false) ? restoreItem : active
@@ -371,7 +460,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         }
         items[index].isClosing = true
         items[index].userClosed = !automatic
-        items[index].tab.close()   // removed in tabDidClose (a "Stay" keeps it)
+        items[index].tab?.close()   // removed in tabDidClose (a "Stay" keeps it)
         refreshChrome()
     }
 
@@ -384,8 +473,9 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         guard let item = active else { return }
         window.title = item.displayTitle
         if resetAddress { addressField.forceText(item.url?.absoluteString ?? "") }
-        backButton.isEnabled = item.tab.canGoBack
-        forwardButton.isEnabled = item.tab.canGoForward
+        backButton.isEnabled = item.tab?.canGoBack ?? false
+        forwardButton.isEnabled = item.tab?.canGoForward ?? false
+        reloadButton.isEnabled = !item.isAI
         let symbol = item.isLoading ? "xmark" : "arrow.clockwise"
         let label = item.isLoading ? "Stop" : "Reload"
         reloadButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
@@ -393,21 +483,21 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         reloadButton.setAccessibilityLabel(label)
         progress.doubleValue = item.progress
         progress.isHidden = !item.isLoading
-        let zoom = Int(item.tab.zoomPercent.rounded())
+        let zoom = Int((item.tab?.zoomPercent ?? 100).rounded())
         zoomBadge.isHidden = zoom == 100
         zoomBadge.title = "\(zoom)%"
     }
 
     // MARK: Actions (menu items go through AppDelegate)
 
-    @objc func goBack(_ sender: Any?) { active.map(clearCrash); active?.tab.goBack() }
-    @objc func goForward(_ sender: Any?) { active.map(clearCrash); active?.tab.goForward() }
+    @objc func goBack(_ sender: Any?) { active.map(clearCrash); active?.tab?.goBack() }
+    @objc func goForward(_ sender: Any?) { active.map(clearCrash); active?.tab?.goForward() }
     @objc func toggleDevTools(_ sender: Any?) {
         guard let tab = active?.tab else { return }
         if tab.hasDevTools { tab.closeDevTools() } else { tab.showDevTools() }
     }
-    @objc func reload(_ sender: Any?) { active?.tab.reload() }
-    @objc func stop(_ sender: Any?) { active?.tab.stopLoading() }
+    @objc func reload(_ sender: Any?) { active?.tab?.reload() }
+    @objc func stop(_ sender: Any?) { active?.tab?.stopLoading() }
     @objc func reloadOrStop(_ sender: Any?) { (active?.isLoading ?? false) ? stop(sender) : reload(sender) }
     @objc func focusAddress(_ sender: Any?) {
         window.makeKeyAndOrderFront(nil)
@@ -415,6 +505,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         addressField.focusAndSelectAll()
     }
     @objc func newTab(_ sender: Any?) { if !isRepeatingKey { addTab(url: homeURL, focusAddress: true) } }
+    @objc func newAITab(_ sender: Any?) { if !isRepeatingKey { addAITab() } }
     @objc func closeActiveTab(_ sender: Any?) { if !isRepeatingKey { closeTab(at: activeIndex) } }
     @objc func showNextTab(_ sender: Any?) { cycle(by: 1) }
     @objc func showPreviousTab(_ sender: Any?) { cycle(by: -1) }
@@ -450,9 +541,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
 
     func openInCurrentTab(_ url: URL) {
         guard let item = active else { openInNewTab(url); return }
-        clearCrash(item)
-        item.tab.navigate(to: url)
-        item.tab.focus()
+        navigate(item, to: url)
     }
 
     @objc func reopenClosedTab(_ sender: Any?) {
@@ -470,7 +559,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
     var findIsVisible: Bool { findVisible }
 
     @objc func showFind(_ sender: Any?) {
-        guard active != nil else { return }
+        guard active?.tab != nil else { return }
         findVisible = true
         findBar.isHidden = false
         findHeight.constant = FindBar.height
@@ -481,9 +570,9 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
 
     func hideFind(refocus: Bool = true) {
         guard findVisible else { return }
-        active?.tab.stopFinding(false)
+        active?.tab?.stopFinding(false)
         hideFindUI()
-        if refocus { active?.tab.focus() }
+        if refocus { active?.focusContent() }
     }
 
     /// Hides the bar without talking to any tab (e.g. its tab is already gone).
@@ -518,22 +607,22 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
 
     // MARK: Zoom
 
-    @objc func zoomIn(_ sender: Any?) { active?.tab.zoomIn() }
-    @objc func zoomOut(_ sender: Any?) { active?.tab.zoomOut() }
-    @objc func resetZoom(_ sender: Any?) { active?.tab.resetZoom() }
+    @objc func zoomIn(_ sender: Any?) { active?.tab?.zoomIn() }
+    @objc func zoomOut(_ sender: Any?) { active?.tab?.zoomOut() }
+    @objc func resetZoom(_ sender: Any?) { active?.tab?.resetZoom() }
 
     var tabCount: Int { items.count }
-    var canGoBack: Bool { active?.tab.canGoBack ?? false }
-    var canGoForward: Bool { active?.tab.canGoForward ?? false }
+    var canGoBack: Bool { active?.tab?.canGoBack ?? false }
+    var canGoForward: Bool { active?.tab?.canGoForward ?? false }
     var pageIsLoading: Bool { active?.isLoading ?? false }
     var hasTab: Bool { active != nil }
+    /// True when the active tab is a web page (AI tabs have no navigation, find, zoom or DevTools).
+    var hasWebTab: Bool { active?.tab != nil }
 
     private func submit(_ text: String) -> Bool {
         guard let url = AddressNormalizer.url(from: text), let item = active else { return false }
         addressField.stringValue = url.absoluteString
-        clearCrash(item)
-        item.tab.navigate(to: url)
-        item.tab.focus()
+        navigate(item, to: url)
         return true
     }
 
@@ -542,6 +631,16 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
     func tabStrip(_ strip: TabStripView, didSelect index: Int) { select(index, focusPage: true) }
     func tabStrip(_ strip: TabStripView, didClose index: Int) { closeTab(at: index) }
     func tabStripDidRequestNewTab(_ strip: TabStripView) { newTab(nil) }
+    func tabStripDidRequestNewAITab(_ strip: TabStripView) { newAITab(nil) }
+
+    /// Clicks on the resting-row buttons just act (no hover-reveal dwell afterwards).
+    @objc private func slimNewTab() { suppressRevealUntilExit(); newTab(nil) }
+    @objc private func slimNewAITab() { suppressRevealUntilExit(); newAITab(nil) }
+    private func suppressRevealUntilExit() {
+        revealTimer?.invalidate()
+        revealTimer = nil
+        suppressReveal = true
+    }
 
     // MARK: Window
 
@@ -772,7 +871,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         let view = CrashView(status: status) { [weak self, weak item] in
             guard let self, let item else { return }
             self.clearCrash(item)
-            item.tab.reload()
+            item.tab?.reload()
         }
         view.translatesAutoresizingMaskIntoConstraints = false
         view.isHidden = i != activeIndex
@@ -796,15 +895,22 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         item.crashView?.removeFromSuperview()
         item.crashView = nil
         item.crashStatus = nil
-        if item === active, window.firstResponder == nil || window.firstResponder === window { item.tab.focus() }
+        if item === active, window.firstResponder == nil || window.firstResponder === window { item.focusContent() }
         refreshChrome()
     }
 
     func tabDidClose(_ tab: BRTab) {
         guard let i = index(of: tab) else { return }
+        removeItem(at: i)
+    }
+
+    /// Drops the tab at `i` (a web tab the engine finished closing, or an AI tab) and picks the next one.
+    private func removeItem(at i: Int) {
+        guard items.indices.contains(i) else { return }
         items[i].crashView?.removeFromSuperview()
         if i == activeIndex { hideFindUI(); closePermissionPopover(); AIMeaningPopover.closeCurrent() }   // find state belonged to the tab that is going away
-        tab.view.removeFromSuperview()
+        items[i].chat?.teardown()
+        items[i].contentView.removeFromSuperview()
         let removed = items.remove(at: i)
         if restoreItem === removed { restoreItem = nil }
         // Recently closed: only tabs the user closed (not the quit teardown), and not the last one.
@@ -1006,6 +1112,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSPopoverDelega
         }
         if mods == [.command, .shift] {
             if chars == "t" { return run { reopenClosedTab(nil) } }
+            if chars == "a" { return run { newAITab(nil) } }
             if chars == "l" { return run { Preferences.shared.alwaysShowToolbar.toggle() } }
             if event.keyCode == 24 { zoomIn(nil); return true }   // ⌘+
             switch event.keyCode {
